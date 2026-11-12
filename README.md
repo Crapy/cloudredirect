@@ -72,9 +72,11 @@ save roundtrips by SHA-256, explicit RemoteStorage write/read/delete, playtime
 updates, Gaming Mode, and suspend/resume. Existing statistics and achievement
 data were preserved; a newly earned achievement and every statistic merge type
 have not been demonstrated. The verification record identifies the exact tested
-binaries. Candidate `9295f56` fixes the Steam shutdown abort and passed a normal
-exit on the Deck. A separate shutdown TLS cleanup-order fix and its final build
-and live verification are still pending.
+binaries. Build `8de3a14` passed all ten automated suites and live Deck startup,
+normal Steam shutdown and exit-time provider access without a new core dump or
+TLS error. The installed private app correctly reports its version and the
+installed-but-not-loaded state while Steam is closed. See the verification
+record for the build-specific gameplay and suspend/resume coverage.
 
 Set `DisableCloud: No` in the SLSsteam config and list the games to sync under
 `AdditionalApps`. Use the private CloudRedirect companion app to configure
@@ -124,6 +126,31 @@ builds static dependencies with hidden symbols, runs CTest, and packages
 architecture and glibc requirement. Set `CR_BUILD_JOBS=8` to adjust parallelism.
 Downloads and build outputs are ignored by Git; no Steam binaries or cloud
 credentials belong in the repository.
+
+Docker bind-mount ownership can prevent Git from reading the checkout inside
+the container. The tested `8de3a14` build used the command below, with trust
+limited to `/work` for that container process. It also supplies the host Git
+revision explicitly, keeping the binary version and archive timestamp tied to
+the source checkout. Run from a clean checkout; for an exact source reproduction
+of the tested build, use commit `8de3a14`.
+
+```bash
+test -z "$(git status --porcelain)" || exit 1
+cr_build_commit=$(git rev-parse --short=7 HEAD)
+docker run --rm --platform linux/amd64 \
+  --mount "type=bind,src=$PWD,dst=/work" --workdir /work \
+  --env CR_BUILD_JOBS=8 \
+  --env GIT_CONFIG_COUNT=1 \
+  --env GIT_CONFIG_KEY_0=safe.directory \
+  --env GIT_CONFIG_VALUE_0=/work \
+  registry.gitlab.steamos.cloud/steamrt/sniper/sdk@sha256:bb30053d3cd19d35c76ae69b2790dbaa1430448006f8240cb6d7e723f2d1940e \
+  bash scripts/build-linux64-container.sh "-DCR_GIT_SHA=$cr_build_commit"
+```
+
+This does not change the host's Git configuration. The shorter wrapper also
+accepts `-DCR_GIT_SHA`, but without container-local Git trust the archive
+timestamp falls back to zero. Supply the current revision on each release build
+so an older CMake cache cannot retain a previous version override.
 
 The archive contains a matched `cloud_redirect.so` / `cloud_redirect_cli`
 pair, its installer, checksums, and dependency licenses. For an existing

@@ -121,6 +121,10 @@ For Deep Rock Galactic: Survivor (app `2321470`):
   `(size_t) k <= need - bus->rbuffer_size` in `bus-socket.c:1458`. This is a
   different process and stack from the injected Steam shutdown abort. The
   available trace does not establish its root cause or prove an upstream fault.
+  A separate September 7 report in
+  [ValveSoftware/SteamOS issue 2474](https://github.com/ValveSoftware/SteamOS/issues/2474)
+  contains the same libseat/sd-bus assertion on a beta client; this is matching
+  evidence, not proof of a shared cause or an official fix.
 
 ## Shutdown-fix candidate `9295f56`
 
@@ -142,35 +146,60 @@ For Deep Rock Galactic: Survivor (app `2321470`):
 - Shutdown exposed a separate TLS failure: the exit-time provider operation
   returned curl error 35. A network-free reproduction against the pinned static
   OpenSSL build confirmed automatic crypto cleanup running before
-  CloudRedirect's final network flush. The fix to suppress that premature
-  automatic cleanup and the production regression test are in progress.
+  CloudRedirect's final network flush. The fix and production regression test
+  are included in `8de3a14`, verified below.
 - Gaming Mode, suspend/resume and the user gameplay roundtrip above were
   exercised with `1f4700b5...`; they have not been repeated against `9295f56`.
 
-Automated native, hook, installer and UI checks are recorded by the build/test
-tools. The live results above distinguish the earlier smoke tests from checks
-of the exact candidates identified by SHA-256. Candidate `9295f56` includes the
-hook-teardown repair and string statistic-type fallback for schemas without
-numeric `type_int`. Its Steam exit crash is fixed, but the remaining shutdown
-TLS defect prevents treating it as a completed release. None of these checks
-demonstrates a new natural achievement unlock or every statistic merge type.
+## Runtime-tested build `8de3a14`
 
-## Remaining acceptance checks
+- Version `2.6.6+8de3a14` includes both shutdown fixes and the string
+  statistic-type fallback. All ten automated test suites passed, including the
+  real Gum unmap/exit tests and the pinned static TLS lifecycle regression.
+- Deployed library SHA-256:
+  `0daa1115656c4ec0a33c42f6c81bbda7e013dbb1dd5e8858c62f25fd21dce8c3`.
+  Matching CLI SHA-256:
+  `017eb6ded4f0287310309ac19fce4dd8c7d179295ab5d2fce1131d23fd1e2440`.
+- Desktop Steam reported ready at `01:07:13`; seed processing completed at
+  `01:07:55`. Normal shutdown ran from `01:08:30` to `01:08:36`. Logs recorded
+  stopped Gum state retained for unmapped targets, four applications flushed,
+  a successful Google Drive statistics GET during exit at `01:08:35`, all
+  workers joined, and shutdown complete. There were no TLS errors, remaining
+  Steam processes, or new core dumps since the `01:08:25` test baseline.
+- The preceding failed TLS request had not changed the provider's 542-minute
+  total or statistics/achievement data; no data loss was observed.
+- Installed private Flatpak SHA-256:
+  `005fa49d68fb819aa17d3005259d802d15ec58274af56604f7a0e61012b132a3`.
+  Its OSTree app commit is
+  `46d3c8ed6f3b162a8ad6afc49d7f4579ebb9eff2682b16e2070f1074c64d5782`.
+  Bundle re-import verified the exact native pair, UI version, private app ID
+  and notices. On-device screenshots showed `2.6.6+8de3a14`, `Installed, not
+  loaded` while Steam was closed, and the provider as authenticated. The earlier
+  loaded-state screenshot showed `Ready`; the two states are not conflated.
+- A guarded attempt to inspect new statistic/achievement capture resolved to
+  effective app `480` in Desktop Mode. The helper refused all storage/statistic
+  access in that context and made no changes. It is not evidence of a new
+  achievement or game statistic being captured.
+- Returned to Gaming Mode with Steam running under `-gamepadui`. Diagnostics
+  confirmed version `2.6.6+8de3a14`, the exact `0daa1115...` installed library,
+  and ready cloud, statistics and playtime hooks. No new core dump appeared
+  from the `01:08:25` baseline through this mode transition.
 
-- Finish and regression-test the TLS cleanup-order fix. Verify the exit-time
-  provider flush succeeds on the Deck and that normal Steam shutdown still
-  completes without a new abort/core dump.
-- Build and test the final native pair and matching private Flatpak, then
-  confirm the deployed artifact's identity and readiness. Recheck the private
-  UI's displayed status against that rebuilt pair.
-- Repeat the relevant Gaming Mode and suspend/resume checks on the final pair;
-  inspect the separate gamescope failure if it recurs.
+## Verification limits
+
+- Final Gaming Mode startup passed. The recorded suspend/resume and user
+  gameplay roundtrip used the earlier `1f4700b5...` build; they have not been
+  repeated with `8de3a14`.
 - A new natural achievement/stat change remains untested. The preserved
   six-statistics/six-block snapshot and playtime changes do not demonstrate a
   newly earned achievement or all statistic merge semantics.
 - The installer rollback/reinstallation passed for `9295f56`, preserving the
-  recorded configuration and saves; record the final deployed pair's hashes
-  after the TLS fix.
+  recorded configuration and saves. The final deployed artifact hashes are
+  recorded above.
+- Google Drive was the live provider tested. Other providers and other Steam
+  builds are not covered by these live checks. Recheck the separate gamescope
+  failure if it recurs; its cause remains unproven.
 
-Verification is still in progress. Do not label the final release complete until
-the outstanding checks have either passed or are explicitly reported as untested.
+The loading failure and both reproduced CloudRedirect shutdown defects have
+passed live regression checks. This record distinguishes those results from
+the manual scenarios that remain untested.
