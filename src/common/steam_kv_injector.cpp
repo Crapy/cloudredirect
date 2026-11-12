@@ -14,6 +14,7 @@
 #include <link.h>
 #include <cstdio>
 #include <cstring>
+#include "linux64_profile.h"
 #endif
 
 namespace SteamKvInjector {
@@ -29,17 +30,23 @@ static bool QuotaValueLooksValid(uint64_t quota, uint64_t files) {
     return true;
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__x86_64__)
 
-using GetAppInfoFn = void* (__fastcall*)(void* cache, uint32_t appId);
-using GetSectionFn = void* (__fastcall*)(void* appInfo, uint32_t sectionId);
-using KvFindKeyFn = void* (__fastcall*)(void* parent, const char* name, uint8_t bCreate, void* outChild);
-using ReadConfigU64Fn = uint64_t (__fastcall*)(void* cache, uint64_t appId, uint32_t sectionId, const char* keyName, uint64_t defaultVal);
-using KvGetUint64Fn = uint64_t (__fastcall*)(void* kvNode, uint64_t defaultVal, void* outStatus);
-using KvGetIntFn = int (__fastcall*)(void* kvNode, int defaultVal, void* outStatus);
-using KvSetUint64Fn = void (__fastcall*)(void* kvNode, uint64_t value);
-using KvSetIntFn = void (__fastcall*)(void* kvNode, int value);
-using KvSetStringFn = void (__fastcall*)(void* kvNode, const char* value);
+#ifdef _WIN32
+#define CR_KV_CALL __fastcall
+#else
+#define CR_KV_CALL
+#endif
+
+using GetAppInfoFn = void* (CR_KV_CALL*)(void* cache, uint32_t appId);
+using GetSectionFn = void* (CR_KV_CALL*)(void* appInfo, uint32_t sectionId);
+using KvFindKeyFn = void* (CR_KV_CALL*)(void* parent, const char* name, uint8_t bCreate, void* outChild);
+using ReadConfigU64Fn = uint64_t (CR_KV_CALL*)(void* cache, uint64_t appId, uint32_t sectionId, const char* keyName, uint64_t defaultVal);
+using KvGetUint64Fn = uint64_t (CR_KV_CALL*)(void* kvNode, uint64_t defaultVal, void* outStatus);
+using KvGetIntFn = int (CR_KV_CALL*)(void* kvNode, int defaultVal, void* outStatus);
+using KvSetUint64Fn = void (CR_KV_CALL*)(void* kvNode, uint64_t value);
+using KvSetIntFn = void (CR_KV_CALL*)(void* kvNode, int value);
+using KvSetStringFn = void (CR_KV_CALL*)(void* kvNode, const char* value);
 
 struct Resolved {
     void** globalEnginePtrPtr = nullptr;
@@ -79,6 +86,23 @@ void Configure(const ResolvedKvAddrs& addrs) {
 bool Init() {
     bool success = false;
     std::call_once(g_initOnce, [&]() {
+#ifndef _WIN32
+        // Independently disassembled Linux64 profile, gated by ELF build ID.
+        // Use Steam's own lookup to avoid duplicating its tree/node layouts.
+        ResolvedKvAddrs native;
+        native.globalEnginePtrPtr = static_cast<void**>(Linux64::Resolve(0x332d0b0, sizeof(void*), false));
+        native.getAppInfo = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x104fb20));
+        native.getSection = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x104c5f0));
+        native.readConfigU64 = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x104fde0));
+        native.kvFindKey = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x30643a0));
+        native.kvGetUint64 = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x305c8b0));
+        native.kvGetInt = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x305c390));
+        native.kvSetUint64 = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x305d9b0));
+        native.kvSetInt = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x305d970));
+        native.kvSetString = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x305d820));
+        native.appInfoCacheOffset = 0x13d8; // IsCloudEnabledForApp loads engine + this offset.
+        Configure(native);
+#endif
         if (!g_configuredSet.load(std::memory_order_acquire)) {
             LOG("[KvInjector] Init: Configure() not called; resolver addresses required");
             return;
@@ -111,6 +135,7 @@ bool Init() {
         g_r.kvSetString   = reinterpret_cast<KvSetStringFn>(c.kvSetString);
         g_r.appInfoCacheOffset = c.appInfoCacheOffset;
 
+#ifdef _WIN32
         MEMORY_BASIC_INFORMATION mbi = {};
         if (VirtualQuery((LPCVOID)g_r.getAppInfo, &mbi, sizeof(mbi)) == 0 ||
             mbi.State != MEM_COMMIT ||
@@ -120,6 +145,7 @@ bool Init() {
                 g_r.getAppInfo);
             return;
         }
+#endif
 
         LOG("[KvInjector] Init: using resolver addresses (engine global @ %p, cacheOff 0x%X)",
             g_r.globalEnginePtrPtr, g_r.appInfoCacheOffset);
@@ -1024,6 +1050,8 @@ bool InjectSaveFiles(uint32_t appId, const std::vector<SaveFileRule>& rules) {
 void** GetEngineGlobalPtr() {
 #ifdef _WIN32
     return nullptr; // Windows uses a different resolution path
+#elif defined(__x86_64__)
+    return g_r.globalEnginePtrPtr;
 #else
     return g_r.globalEnginePtr;
 #endif

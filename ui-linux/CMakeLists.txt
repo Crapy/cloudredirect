@@ -5,6 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
+option(CR_PRIVATE_BUILD "Disable public updates for a private build" ON)
+set(CR_APP_ID "org.cloudredirect.CloudRedirect.Private" CACHE STRING "Desktop and Flatpak application ID")
 
 # ── Read version from Version.props ─────────────────────────────────────
 if(NOT CR_RELEASE_VERSION)
@@ -51,6 +53,7 @@ qt_add_executable(cloud-redirect-ui
     src/main.cpp
     src/backend.cpp
     src/deployer.cpp
+    src/deployment_store.cpp
     src/oauthservice.cpp
 )
 
@@ -78,6 +81,8 @@ target_include_directories(cloud-redirect-ui PRIVATE src)
 
 target_compile_definitions(cloud-redirect-ui PRIVATE
     CR_VERSION="${CR_VERSION}"
+    CR_PRIVATE_BUILD=$<BOOL:${CR_PRIVATE_BUILD}>
+    CR_APP_ID="${CR_APP_ID}"
 )
 
 target_link_libraries(cloud-redirect-ui PRIVATE

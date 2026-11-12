@@ -11,14 +11,17 @@
 namespace StatsStore {
 
 // Account-wide blob callbacks (one read/write for all apps, not per-app).
+// The store captures accountId and resetApps together with the data. Callbacks
+// must use those values even if Steam changes accounts while I/O is pending.
 using CloudPullAllFn =
-    std::function<bool(std::unordered_map<uint32_t, std::string>& out)>;
+    std::function<bool(uint32_t accountId, std::unordered_map<uint32_t, std::string>& out)>;
 using CloudPushAllFn =
-    std::function<void(const std::unordered_map<uint32_t, std::string>& all)>;
+    std::function<void(uint32_t accountId, const std::unordered_map<uint32_t, std::string>& all,
+                       const std::unordered_set<uint32_t>& resetApps)>;
 // Read one legacy per-app blob for migration into the account blob.
-using CloudPullLegacyFn = std::function<std::string(uint32_t appId)>;
+using CloudPullLegacyFn = std::function<std::string(uint32_t accountId, uint32_t appId)>;
 // Read one legacy Playtime/<appId>.bin for migration recovery.
-using CloudPullLegacyPlaytimeFn = std::function<std::string(uint32_t appId)>;
+using CloudPullLegacyPlaytimeFn = std::function<std::string(uint32_t accountId, uint32_t appId)>;
 void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
                       CloudPullLegacyFn pullLegacy = nullptr,
                       CloudPullLegacyPlaytimeFn pullLegacyPlaytime = nullptr);
@@ -60,6 +63,14 @@ struct DevicePlaytime {
     std::map<uint32_t, uint32_t> days;
 };
 
+// An authoritative correction to one platform's imported localconfig baseline.
+// Zero is a persistent tombstone. Real per-device counters remain max-merged.
+struct MigrationReconcile {
+    uint64_t revision = 0;
+    std::string writer;
+    uint32_t minutes = 0;
+};
+
 struct PlaytimeData {
     // Derived totals (recomputed from perDevice).
     uint32_t minutesForever = 0;
@@ -73,6 +84,7 @@ struct PlaytimeData {
 
     // Per-device sub-totals keyed by hostname (merge source of truth).
     std::map<std::string, DevicePlaytime> perDevice;
+    std::map<std::string, MigrationReconcile> migrationReconcile;
 
     // True once any device bucket carries day tracking (parsed from a blob that
     // had it, or accrued locally). Gates the derived two-week total: without it
@@ -117,8 +129,8 @@ bool WaitForSeed(uint32_t timeoutMs);
 // boot-time sweep skipped (accountId not yet known). Flags dirty, no push.
 void RetryNativeImportsAfterLogin();
 
-// Clear per-account in-memory caches on a Steam account switch so one account's
-// stats don't leak into the next. No push. Returns true if state was cleared.
+// Save outgoing sessions under their captured account, then clear per-account
+// caches. Pending cloud writes retain that explicit account. Returns true on switch.
 bool ResetForAccountSwitch(uint32_t newAccountId);
 
 // Test-only: reset all per-account state plus the last-seen account id so tests
@@ -173,6 +185,9 @@ uint32_t GetDiskAccountId();
 std::vector<uint32_t> GetTrackedApps();
 
 void FlushAll();
+// Wait for every queued/detached cloud snapshot callback, including workers
+// still waiting for serialization. Call after the final FlushAll at shutdown.
+void DrainCloudPushes();
 
 // Merge two app-stats JSONs (monotonic playtime, union achievements).
 std::string MergeAppStatsJson(const std::string& base, const std::string& incoming);

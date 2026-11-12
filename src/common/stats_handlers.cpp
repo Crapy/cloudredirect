@@ -13,17 +13,36 @@ namespace StatsHandlers {
 // Track which apps have active game sessions for playtime
 static std::unordered_set<uint32_t> g_activeApps;
 static std::mutex g_sessionMutex;
+static uint32_t g_sessionAccount = 0;
 
 // Namespace-app predicate (installed by the platform layer). When unset, we
 // fail CLOSED -- track nothing -- so real games are never accidentally synced.
 static NamespacePredicate g_isNamespaceApp;
+static std::mutex g_predicateMutex;
 
 void SetNamespacePredicate(NamespacePredicate pred) {
+    std::lock_guard<std::mutex> lock(g_predicateMutex);
     g_isNamespaceApp = std::move(pred);
 }
 
 static bool IsNamespaceApp(uint32_t appId) {
-    return g_isNamespaceApp && g_isNamespaceApp(appId);
+    NamespacePredicate predicate;
+    { std::lock_guard<std::mutex> lock(g_predicateMutex); predicate = g_isNamespaceApp; }
+    return predicate && predicate(appId);
+}
+
+bool ResetForAccountSwitch(uint32_t accountId) {
+    std::lock_guard<std::mutex> lock(g_sessionMutex);
+    const bool changed = StatsStore::ResetForAccountSwitch(accountId);
+    if (accountId && (changed || g_sessionAccount != accountId)) {
+        g_activeApps.clear();
+        g_sessionAccount = accountId;
+    }
+    return changed;
+}
+
+static bool AccountMatches(uint32_t expected) {
+    return !expected || StatsStore::GetDiskAccountId() == expected;
 }
 
 void Init() {
@@ -31,7 +50,7 @@ void Init() {
 }
 
 // Player.GetUserStats#1 handler. Wire: req{appid(2),crc(4)} -> resp{crc(2),schema(3),stats(4)}.
-CloudIntercept::RpcResult HandleGetUserStats(uint32_t appId, const std::vector<PB::Field>& reqBody) {
+CloudIntercept::RpcResult HandleGetUserStats(uint32_t appId, const std::vector<PB::Field>& reqBody, uint32_t expectedAccount) {
     uint32_t clientCrc = 0;
     auto* crcField = PB::FindField(reqBody, 4); // crc_stats
     if (crcField) clientCrc = (uint32_t)crcField->varintVal;
@@ -43,6 +62,8 @@ CloudIntercept::RpcResult HandleGetUserStats(uint32_t appId, const std::vector<P
             LOG("[Stats] GetUserStats app=%u: seed timed out after 10 s", appId);
     }
 
+    std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+    if (!AccountMatches(expectedAccount)) return {};
     // Snapshot: thread-safe copy taken under the store lock.
     StatsStore::AppStats stats = StatsStore::Snapshot(appId);
 
@@ -107,7 +128,9 @@ static void WriteGame(PB::Writer& out, uint32_t appId, const StatsStore::Playtim
     out.WriteSubmessage(1, game);                     // games (repeated)
 }
 
-CloudIntercept::RpcResult HandleGetLastPlayedTimes(const std::vector<PB::Field>& reqBody) {
+CloudIntercept::RpcResult HandleGetLastPlayedTimes(const std::vector<PB::Field>& reqBody, uint32_t expectedAccount) {
+    std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+    if (!AccountMatches(expectedAccount)) return {};
     uint32_t minLastPlayed = 0;
     auto* minField = PB::FindField(reqBody, 1);
     if (minField) minLastPlayed = (uint32_t)minField->varintVal;
@@ -136,7 +159,9 @@ CloudIntercept::RpcResult HandleGetLastPlayedTimes(const std::vector<PB::Field>&
 }
 
 // Build LastPlayedTimes notification body for live UI injection.
-PB::Writer BuildLastPlayedNotificationBody(const std::vector<uint32_t>& appIds) {
+PB::Writer BuildLastPlayedNotificationBody(const std::vector<uint32_t>& appIds, uint32_t expectedAccount) {
+    std::lock_guard<std::mutex> sessionLock(g_sessionMutex);
+    if (!AccountMatches(expectedAccount)) return {};
     PB::Writer body;
     for (uint32_t appId : appIds) {
         StatsStore::PlaytimeData pt = StatsStore::GetPlaytime(appId);
@@ -299,7 +324,7 @@ std::optional<std::vector<uint8_t>> HandleLegacyStoreUserStats2(
 }
 
 // Observe CMsgClientGamesPlayed (EMsg 5410) for playtime session tracking.
-std::vector<uint32_t> ObserveGamesPlayed(const uint8_t* body, size_t bodyLen) {
+std::vector<uint32_t> ObserveGamesPlayed(const uint8_t* body, size_t bodyLen, uint32_t expectedAccount) {
     auto fields = PB::Parse(body, bodyLen);
 
     std::unordered_set<uint32_t> currentApps;
@@ -321,6 +346,12 @@ std::vector<uint32_t> ObserveGamesPlayed(const uint8_t* body, size_t bodyLen) {
     }
 
     std::lock_guard<std::mutex> lock(g_sessionMutex);
+    if (!AccountMatches(expectedAccount)) return {};
+    const auto account = StatsStore::GetDiskAccountId();
+    if (account != g_sessionAccount) {
+        g_activeApps.clear();
+        g_sessionAccount = account;
+    }
 
     for (uint32_t appId : currentApps) {
         if (g_activeApps.find(appId) == g_activeApps.end()) {
@@ -343,7 +374,7 @@ std::vector<uint32_t> ObserveGamesPlayed(const uint8_t* body, size_t bodyLen) {
 }
 
 // Observe StoreUserStats2 (EMsg 5466) -- re-read native blob for new unlocks.
-void ObserveStoreUserStats(const uint8_t* body, size_t bodyLen) {
+void ObserveStoreUserStats(const uint8_t* body, size_t bodyLen, uint32_t expectedAccount) {
     // Raw flag only: shared code; Windows callers apply the ST-gate at their hook sites.
     if (!MetadataSync::syncAchievements.load(std::memory_order_relaxed)) return;
 
@@ -354,7 +385,8 @@ void ObserveStoreUserStats(const uint8_t* body, size_t bodyLen) {
     uint32_t appId = (uint32_t)(gameIdField->varintVal & 0xFFFFFF);
     if (appId == 0 || !IsNamespaceApp(appId)) return;
 
-    StatsStore::CaptureNativeUnlocks(appId);
+    std::lock_guard<std::mutex> lock(g_sessionMutex);
+    if (AccountMatches(expectedAccount)) StatsStore::CaptureNativeUnlocks(appId);
 }
 
 void Shutdown() {
@@ -366,6 +398,7 @@ void Shutdown() {
         g_activeApps.clear();
     }
     StatsStore::FlushAll();
+    StatsStore::DrainCloudPushes();
     LOG("[Stats] Shutdown complete");
 }
 

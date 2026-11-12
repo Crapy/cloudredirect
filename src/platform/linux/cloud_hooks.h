@@ -10,6 +10,7 @@ namespace CloudHooks
 
     // Called after IsCloudEnabledForApp hook is installed
     void SetOriginalIsCloudEnabled(void* orig);
+    void SetEnabled(bool enabled);
 
     // Resolve protobuf helper functions from the loaded steamclient.so.
     // Must be called after steamclient is loaded. Returns true on success.
@@ -17,7 +18,7 @@ namespace CloudHooks
 
     // Install the GamesPlayed observer (playtime tracking) using the resolved
     // protobuf serializer. Call after ResolveProtobufHelpers succeeds.
-    void InstallGamesPlayedObserver(uintptr_t steamclientBase, size_t steamclientSize);
+    bool InstallGamesPlayedObserver(uintptr_t steamclientBase, size_t steamclientSize);
 
     // Signal hooks to stop and wait for in-flight calls to drain.
     void BeginShutdown();

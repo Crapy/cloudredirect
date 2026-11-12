@@ -393,7 +393,7 @@ static void ScheduleStartupMetadataSync() {
 
     // Reset stats cache on account switch (prevents cross-account inheritance).
     uint32_t accountId = GetAccountId();
-    bool switched = StatsStore::ResetForAccountSwitch(accountId);
+    bool switched = StatsHandlers::ResetForAccountSwitch(accountId);
 
     // Re-run native imports now that accountId is known. Once per login.
     static std::atomic<bool> s_postLoginImportStarted{false};
@@ -798,7 +798,7 @@ void SetAccountId(uint32_t accountId) {
     // Unblock disk reads immediately so GetPlaytime can serve from the
     // local cache before the cloud pull finishes.
     if (accountId != 0)
-        StatsStore::ResetForAccountSwitch(accountId);
+        StatsHandlers::ResetForAccountSwitch(accountId);
 }
 
 // recursion guard
@@ -2682,7 +2682,7 @@ void TriggerDeferredSeed(const std::vector<uint32_t>& apps) {
     // MigrateUnscopedFiles has to move them later when the first RPC arrives.
     uint32_t acct = GetAccountId();
     if (acct != 0)
-        StatsStore::ResetForAccountSwitch(acct);
+        StatsHandlers::ResetForAccountSwitch(acct);
     LOG("[VtHook] Deferred seed: %zu app(s), account=%u", apps.size(), acct);
     std::thread seed([apps] {
         if (g_shuttingDown.load(std::memory_order_acquire)) return;
@@ -4682,8 +4682,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
     // stats JSON), not one blob per app (a Drive round-trip per app at startup).
     StatsStore::SetCloudProvider(
         // pullAll: one download of the account blob, split into per-app entries.
-        [](std::unordered_map<uint32_t, std::string>& out) -> bool {
-            uint32_t accountId = GetAccountId();
+        [](uint32_t accountId, std::unordered_map<uint32_t, std::string>& out) -> bool {
             if (accountId == 0) return false;
             std::vector<uint8_t> data;
             auto fetch = CloudStorage::FetchCloudMetadataStatus(
@@ -4704,14 +4703,12 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         },
         // pushAll: RMW-merge our snapshot onto the live blob (don't clobber
         // another device) and upload once; skip if nothing changed.
-        [](const std::unordered_map<uint32_t, std::string>& all) {
+        [](uint32_t accountId, const std::unordered_map<uint32_t, std::string>& all, const std::unordered_set<uint32_t>& resetApps) {
             // This runs on a detached worker (off Steam's net thread). Register
             // with the in-flight drain so CloudStorage::Shutdown waits for the
             // provider read below before tearing g_provider down (UAF guard).
             CloudStorage::InflightSyncScope guard;
             if (!guard.entered) return;
-
-            uint32_t accountId = GetAccountId();
             if (accountId == 0) return;
 
             // Read the current account blob as the merge base.
@@ -4725,9 +4722,8 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
                 if (parsed.type == Json::Type::Object) root = std::move(parsed);
             }
 
-            // Consume apps that were intentionally reset -- these must replace
+            // Captured reset apps belong to this snapshot and must replace
             // (not merge) the cloud entry so old achievements can't resurrect.
-            auto resetApps = StatsStore::ConsumeResetApps();
 
             // Fold each app onto the live cloud entry (monotonic merge, not replace).
             bool changed = false;
@@ -4755,10 +4751,9 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
                 accountId, CloudIntercept::kAccountScopeAppId, "stats.json", merged);
         },
         // pullLegacy: read one app's old per-app blob for migration into the account blob.
-        [](uint32_t appId) -> std::string {
+        [](uint32_t accountId, uint32_t appId) -> std::string {
             CloudStorage::InflightSyncScope guard;
             if (!guard.entered) return std::string();
-            uint32_t accountId = GetAccountId();
             if (accountId == 0) return std::string();
             std::vector<uint8_t> data;
             if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
@@ -4767,10 +4762,9 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
             return std::string();
         },
         // pullLegacyPlaytime: read one app's first-format Playtime/<appId>.bin from cloud.
-        [](uint32_t appId) -> std::string {
+        [](uint32_t accountId, uint32_t appId) -> std::string {
             CloudStorage::InflightSyncScope guard;
             if (!guard.entered) return std::string();
-            uint32_t accountId = GetAccountId();
             if (accountId == 0) return std::string();
             std::vector<uint8_t> data;
             if (CloudStorage::DownloadLegacyPlaytimeBlob(accountId, appId, data))

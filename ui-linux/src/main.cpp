@@ -12,6 +12,9 @@ using namespace Qt::StringLiterals;
 #ifndef CR_VERSION
 #define CR_VERSION "2.0.5"
 #endif
+#ifndef CR_APP_ID
+#define CR_APP_ID "org.cloudredirect.CloudRedirect.Private"
+#endif
 
 int main(int argc, char *argv[])
 {
@@ -21,13 +24,13 @@ int main(int argc, char *argv[])
     app.setApplicationVersion(CR_VERSION);
     
     // Set window icon: try theme first, fall back to embedded resource
-    QIcon appIcon = QIcon::fromTheme("org.cloudredirect.CloudRedirect");
+    QIcon appIcon = QIcon::fromTheme(CR_APP_ID);
     if (appIcon.isNull())
         appIcon = QIcon(":/icons/cloudredirect.png");
     app.setWindowIcon(appIcon);
     
     // Set desktop filename for Wayland compositor window matching
-    app.setDesktopFileName("org.cloudredirect.CloudRedirect");
+    app.setDesktopFileName(CR_APP_ID);
 
     // Use Breeze style on KDE, fallback to Fusion
     if (QQuickStyle::name().isEmpty())

@@ -1,5 +1,12 @@
 #include "deployer.h"
 #include "utils.h"
+#include "deployment_utils.h"
+#include "deployment_store.h"
+#include <QProcess>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QTimer>
+#include <QRegularExpression>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -10,10 +17,6 @@
 #include <QCryptographicHash>
 #include <unistd.h>
 
-#define ELF_MAGIC 0x464C457F
-#define ELFCLASS32 1
-#define ELFCLASS64 2
-
 static QString getSoVersion(const QString &path)
 {
     QFile f(path);
@@ -22,6 +25,8 @@ static QString getSoVersion(const QString &path)
 
     QByteArray data = f.readAll();
     f.close();
+    if (data.size() < 20)
+        return QString();
 
     const char* p = data.constData();
     const char* end = p + data.size() - 20;
@@ -57,26 +62,14 @@ static QString getSoVersion(const QString &path)
     return QString();
 }
 
-static bool isElf32Bit(const QString &path)
-{
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly))
-        return false;
-    
-    unsigned char header[5];
-    if (f.read(reinterpret_cast<char*>(header), 5) != 5)
-        return false;
-    
-    if (header[0] != 0x7F || header[1] != 'E' || header[2] != 'L' || header[3] != 'F')
-        return false;
-    
-    return header[4] == ELFCLASS32;
-}
-
 Deployer::Deployer(QObject *parent)
     : QObject(parent)
 {
     checkPrerequisites();
+    auto *timer = new QTimer(this);
+    timer->setInterval(10000);
+    connect(timer, &QTimer::timeout, this, &Deployer::refreshRuntimeStatus);
+    timer->start();
 }
 
 bool Deployer::slssteamInstalled() const { return m_slssteamInstalled; }
@@ -87,6 +80,15 @@ bool Deployer::slsCloudBlocked() const { return m_slsCloudBlocked; }
 QString Deployer::statusMessage() const { return m_statusMessage; }
 QString Deployer::bundledVersion() const { return m_bundledVersion; }
 QString Deployer::deployedVersion() const { return m_deployedVersion; }
+QString Deployer::runtimeState() const { return m_runtimeState; }
+QString Deployer::runtimeLabel() const
+{
+    if (m_runtimeState == "ready") return "Ready";
+    if (m_runtimeState == "loaded") return "Loaded, not ready";
+    if (m_runtimeState == "incompatible") return "Incompatible";
+    if (m_runtimeState == "installed") return "Installed, not loaded";
+    return "Not installed";
+}
 
 void Deployer::checkPrerequisites()
 {
@@ -133,6 +135,8 @@ void Deployer::checkPrerequisites()
     m_soDeployPath = crDir + "/cloud_redirect.so";
     m_cliDeployPath = crDir + "/cloud_redirect_cli";
 
+    m_soSourcePath.clear();
+    m_cliSourcePath.clear();
     QString appDir = QCoreApplication::applicationDirPath();
     QString bundledSo = QProcessEnvironment::systemEnvironment().value("CR_BUNDLED_SO");
     QString bundledCli = QProcessEnvironment::systemEnvironment().value("CR_BUNDLED_CLI");
@@ -155,7 +159,7 @@ void Deployer::checkPrerequisites()
     else if (QFile::exists(xdgDataHome() + "/cloud_redirect/cloud_redirect_cli"))
         m_cliSourcePath = xdgDataHome() + "/cloud_redirect/cloud_redirect_cli";
 
-    m_alreadyDeployed = QFile::exists(m_soDeployPath);
+    m_alreadyDeployed = QFile::exists(m_soDeployPath) && QFile::exists(m_cliDeployPath);
 
     m_headcrabInstalled = false;
     QString steamSh;
@@ -183,115 +187,128 @@ void Deployer::checkPrerequisites()
     m_bundledVersion = getSoVersion(m_soSourcePath);
     m_deployedVersion = getSoVersion(m_soDeployPath);
     
-    if (m_alreadyDeployed && !m_soSourcePath.isEmpty()) {
-        if (!QFile::exists(m_soDeployPath)) {
-            m_updateAvailable = true;
-        } else if (m_bundledVersion.isEmpty() || m_deployedVersion.isEmpty()) {
-            QFile srcFile(m_soSourcePath);
-            QFile dstFile(m_soDeployPath);
-            if (srcFile.open(QIODevice::ReadOnly) && dstFile.open(QIODevice::ReadOnly)) {
-                QByteArray srcHash = QCryptographicHash::hash(srcFile.readAll(), QCryptographicHash::Sha256);
-                QByteArray dstHash = QCryptographicHash::hash(dstFile.readAll(), QCryptographicHash::Sha256);
-                if (srcHash != dstHash)
-                    m_updateAvailable = true;
-            }
-        } else if (m_bundledVersion != m_deployedVersion) {
-            m_updateAvailable = true;
+    if (m_alreadyDeployed && !m_soSourcePath.isEmpty() && !m_cliSourcePath.isEmpty()) {
+        const QStringList sources = {m_soSourcePath, m_cliSourcePath};
+        const QStringList destinations = {m_soDeployPath, m_cliDeployPath};
+        for (int i = 0; i < sources.size(); ++i) {
+            QFile source(sources[i]), destination(destinations[i]);
+            if (source.open(QIODevice::ReadOnly) && destination.open(QIODevice::ReadOnly) &&
+                QCryptographicHash::hash(source.readAll(), QCryptographicHash::Sha256) !=
+                QCryptographicHash::hash(destination.readAll(), QCryptographicHash::Sha256))
+                m_updateAvailable = true;
         }
     }
 
-    if (!m_slssteamInstalled) {
-        m_statusMessage = "SLSsteam is not installed. Please install SLSsteam first.";
-    } else if (!m_headcrabInstalled) {
-        m_statusMessage = "h3adcr-b not installed. Did you run h3adcr-b first?";
-    } else if (m_updateAvailable) {
-        m_statusMessage = "Update available. A newer version is bundled with this app.";
-    } else if (m_alreadyDeployed) {
-        m_statusMessage = "CloudRedirect is deployed and active.";
-    } else if (m_soSourcePath.isEmpty()) {
-        m_statusMessage = "cloud_redirect.so not found. Installation may be corrupted.";
-    } else {
-        m_statusMessage = "Ready to deploy.";
-    }
-
+    refreshRuntimeStatus();
     emit checkCompleted();
+}
+
+void Deployer::refreshRuntimeStatus()
+{
+    if (m_diagnosticProcess) return;
+    const bool soExists = QFile::exists(m_soDeployPath);
+    const bool cliExists = QFile::exists(m_cliDeployPath);
+    const bool previouslyDeployed = m_alreadyDeployed;
+    m_alreadyDeployed = soExists && cliExists;
+    if (m_alreadyDeployed != previouslyDeployed) emit checkCompleted();
+    if (!soExists && !cliExists) {
+        m_runtimeState = "not_installed";
+        m_statusMessage = "Install the bundled Linux x86-64 binaries, then restart Steam.";
+    } else if (!DeploymentUtils::isLinuxX64Elf(m_soDeployPath, true) ||
+               !DeploymentUtils::isLinuxX64Elf(m_cliDeployPath, false)) {
+        m_runtimeState = "incompatible";
+        m_statusMessage = "The installed native pair is missing or is not Linux x86-64. Deploy the bundled pair with Steam closed.";
+    } else {
+        // File existence is not evidence of loading. The CLI verifies process
+        // identity, mapped library and status produced by that running process.
+        if (m_runtimeState == "not_installed" || m_runtimeState == "incompatible") {
+            m_runtimeState = "installed";
+            m_statusMessage = "Installed; checking whether Steam has loaded CloudRedirect.";
+        }
+        auto *process = new QProcess(this);
+        m_diagnosticProcess = process;
+        connect(process, &QProcess::finished, this, [this, process](int, QProcess::ExitStatus) {
+            const QJsonDocument document = QJsonDocument::fromJson(process->readAllStandardOutput());
+            const QJsonObject diagnostic = document.object();
+            const QString state = diagnostic.value("state").toString();
+            const QStringList states = {"not_installed", "installed", "loaded", "ready", "incompatible"};
+            if (diagnostic.value("schema_version").toInt() == 1 && states.contains(state)) {
+                m_runtimeState = state;
+                m_statusMessage = diagnostic.value("message").toString();
+                if (m_statusMessage.isEmpty()) m_statusMessage = runtimeLabel();
+            } else {
+                m_runtimeState = "installed";
+                m_statusMessage = "Installed; runtime status could not be verified. Run cloud_redirect_cli --diagnose --json on the host.";
+            }
+            m_diagnosticProcess = nullptr;
+            process->deleteLater();
+            emit runtimeStatusChanged();
+            emit statusMessageChanged();
+        });
+        connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
+            if (error != QProcess::FailedToStart || m_diagnosticProcess != process) return;
+            m_runtimeState = "installed";
+            m_statusMessage = "Installed; the diagnostic CLI could not start on the host.";
+            m_diagnosticProcess = nullptr;
+            process->deleteLater();
+            emit runtimeStatusChanged();
+            emit statusMessageChanged();
+        });
+        if (inFlatpak())
+            process->start("flatpak-spawn", {"--host", "--env=HOME=" + realHomePath(),
+                "--env=XDG_CONFIG_HOME=" + xdgConfigHome(), "--env=XDG_DATA_HOME=" + xdgDataHome(),
+                m_cliDeployPath, "--diagnose", "--json"});
+        else
+            process->start(m_cliDeployPath, {"--diagnose", "--json"});
+        QTimer::singleShot(5000, process, [process]() {
+            if (process->state() != QProcess::NotRunning) process->kill();
+        });
+    }
+    emit runtimeStatusChanged();
     emit statusMessageChanged();
+}
+
+bool Deployer::requireSteamStopped()
+{
+    QProcess process;
+    const QStringList args = {"-x", "steam"};
+    if (inFlatpak()) process.start("flatpak-spawn", QStringList{"--host", "pgrep"} + args);
+    else process.start("pgrep", args);
+    if (!process.waitForFinished(5000) || process.exitStatus() != QProcess::NormalExit || process.exitCode() > 1) {
+        process.kill();
+        process.waitForFinished(1000);
+        m_statusMessage = "Cannot verify that Steam is closed. Run the installer from a host terminal.";
+        emit statusMessageChanged();
+        return false;
+    }
+    if (process.exitCode() == 0) {
+        m_statusMessage = "Close Steam before changing the installed native binaries.";
+        emit statusMessageChanged();
+        return false;
+    }
+    return true;
 }
 
 bool Deployer::deploy()
 {
-    if (!m_slssteamInstalled) {
-        m_statusMessage = "Cannot deploy: SLSsteam is not installed.";
+    if (!requireSteamStopped()) {
+        emit deployCompleted(false);
+        return false;
+    }
+    QString error;
+    if (!installNativePair(m_soSourcePath, m_cliSourcePath, crDataDir(), error)) {
+        m_statusMessage = error;
         emit statusMessageChanged();
         emit deployCompleted(false);
         return false;
     }
-
-    if (!m_headcrabInstalled) {
-        m_statusMessage = "Failed to deploy. Did you run h3adcr-b first?";
-        emit statusMessageChanged();
-        emit deployCompleted(false);
-        return false;
-    }
-
-    if (m_soSourcePath.isEmpty()) {
-        m_statusMessage = "Cannot deploy: cloud_redirect.so not found. Installation may be corrupted.";
-        emit statusMessageChanged();
-        emit deployCompleted(false);
-        return false;
-    }
-
-    if (!isElf32Bit(m_soSourcePath)) {
-        m_statusMessage = "Cannot deploy: cloud_redirect.so is not 32-bit, your compile is bad.";
-        emit statusMessageChanged();
-        emit deployCompleted(false);
-        return false;
-    }
-
-    QString crDir = crDataDir();
-    QDir().mkpath(crDir);
-
-    if (QFile::exists(m_soDeployPath)) {
-        if (!QFile::remove(m_soDeployPath)) {
-            m_statusMessage = "Failed to remove existing " + m_soDeployPath + " (file may be in use by Steam)";
-            emit statusMessageChanged();
-            emit deployCompleted(false);
-            return false;
-        }
-    }
-
-    if (!QFile::copy(m_soSourcePath, m_soDeployPath)) {
-        m_statusMessage = "Failed to copy cloud_redirect.so to " + m_soDeployPath;
-        emit statusMessageChanged();
-        emit deployCompleted(false);
-        return false;
-    }
-
-    QFile::setPermissions(m_soDeployPath,
-        QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
-        QFileDevice::ReadGroup | QFileDevice::ExeGroup |
-        QFileDevice::ReadOther | QFileDevice::ExeOther);
-
-    if (!m_cliSourcePath.isEmpty()) {
-        if (QFile::exists(m_cliDeployPath))
-            QFile::remove(m_cliDeployPath);
-
-        if (!QFile::copy(m_cliSourcePath, m_cliDeployPath)) {
-            qWarning("Failed to copy cloud_redirect_cli to %s", qPrintable(m_cliDeployPath));
-        } else {
-            QFile::setPermissions(m_cliDeployPath,
-                QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
-                QFileDevice::ReadGroup | QFileDevice::ExeGroup |
-                QFileDevice::ReadOther | QFileDevice::ExeOther);
-        }
-    }
-
-    QString configDir = crConfigDir();
-    QDir().mkpath(configDir);
-
     m_alreadyDeployed = true;
-    m_statusMessage = "CloudRedirect deployed to " + crDir + ". Restart Steam to activate.";
+    m_updateAvailable = false;
+    m_runtimeState = "installed";
+    m_deployedVersion = getSoVersion(m_soDeployPath);
+    m_statusMessage = "Linux x86-64 binaries installed. Restart Steam to verify loading. Existing launch settings and save data were preserved.";
     emit statusMessageChanged();
+    emit runtimeStatusChanged();
     emit checkCompleted();
     emit deployCompleted(true);
     return true;
@@ -299,74 +316,31 @@ bool Deployer::deploy()
 
 bool Deployer::update()
 {
-    if (m_soSourcePath.isEmpty()) {
-        m_statusMessage = "No bundled .so found to update from.";
-        emit statusMessageChanged();
-        return false;
-    }
-
-    if (!isElf32Bit(m_soSourcePath)) {
-        m_statusMessage = "Cannot update: cloud_redirect.so is not 32-bit, your compile is bad.";
-        emit statusMessageChanged();
-        return false;
-    }
-
-    QString crDir = crDataDir();
-    QDir().mkpath(crDir);
-
-    if (QFile::exists(m_soDeployPath)) {
-        if (!QFile::remove(m_soDeployPath)) {
-            m_statusMessage = "Cannot update: existing cloud_redirect.so is in use. Close Steam first.";
-            emit statusMessageChanged();
-            return false;
-        }
-    }
-
-    if (!QFile::copy(m_soSourcePath, m_soDeployPath)) {
-        m_statusMessage = "Failed to update cloud_redirect.so";
-        emit statusMessageChanged();
-        return false;
-    }
-    QFile::setPermissions(m_soDeployPath,
-        QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
-        QFileDevice::ReadGroup | QFileDevice::ExeGroup |
-        QFileDevice::ReadOther | QFileDevice::ExeOther);
-
-    if (!m_cliSourcePath.isEmpty()) {
-        if (QFile::exists(m_cliDeployPath))
-            QFile::remove(m_cliDeployPath);
-        if (QFile::copy(m_cliSourcePath, m_cliDeployPath)) {
-            QFile::setPermissions(m_cliDeployPath,
-                QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
-                QFileDevice::ReadGroup | QFileDevice::ExeGroup |
-                QFileDevice::ReadOther | QFileDevice::ExeOther);
-        }
-    }
-
-    m_updateAvailable = false;
-    m_statusMessage = "Updated successfully. Restart Steam to use the new version.";
-    emit statusMessageChanged();
-    emit checkCompleted();
-    return true;
+    return deploy();
 }
 
 bool Deployer::undeploy()
 {
-    if (QFile::exists(m_soDeployPath))
-        QFile::remove(m_soDeployPath);
-    if (QFile::exists(m_cliDeployPath))
-        QFile::remove(m_cliDeployPath);
-
+    if (!requireSteamStopped()) return false;
+    for (const QString &path : {m_soDeployPath, m_cliDeployPath}) {
+        if ((QFile::exists(path) || QFileInfo(path).isSymbolicLink()) && !QFile::remove(path)) {
+            m_statusMessage = "Could not remove " + path + ". No save data was removed.";
+            emit statusMessageChanged();
+            return false;
+        }
+    }
     m_alreadyDeployed = false;
-    m_statusMessage = "CloudRedirect removed. Restart Steam to deactivate.";
+    m_runtimeState = "not_installed";
+    m_statusMessage = "CloudRedirect removed. Saved data and deployment backups were retained.";
     emit statusMessageChanged();
+    emit runtimeStatusChanged();
     emit checkCompleted();
     return true;
 }
 
 bool Deployer::purgeAll()
 {
-    undeploy();
+    if (!undeploy()) return false;
 
     QString configDir = crConfigDir();
     QDir configQDir(configDir);

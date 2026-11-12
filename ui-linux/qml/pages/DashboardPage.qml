@@ -131,7 +131,13 @@ Page {
                         font.bold: true
                     }
                     Label {
-                        text: (backend && backend.deployed) ? "Installed" : "Not installed"
+                        text: deployer ? deployer.runtimeLabel : "Unknown"
+                        opacity: 0.7
+                    }
+                    Label {
+                        text: deployer ? deployer.statusMessage : ""
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
                         opacity: 0.7
                     }
                 }

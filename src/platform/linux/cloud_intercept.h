@@ -24,6 +24,20 @@ std::string GetSteamPath();
 
 // Get the 32-bit account ID from the captured SteamID
 uint32_t GetAccountId();
+uint32_t GetCurrentAccountId();
+// Bind synchronous cloud work to the native request's account, including nested
+// dispatch, while other threads are free to publish a newly logged-in account.
+class AccountScope {
+public:
+    explicit AccountScope(uint32_t accountId);
+    ~AccountScope();
+    AccountScope(const AccountScope&) = delete;
+    AccountScope& operator=(const AccountScope&) = delete;
+private:
+    uint32_t previous_;
+};
+// Read a verified CUser object's native SteamID; never infer a switch from VDF.
+uint32_t GetNativeAccountId(void* user);
 
 // Set the account ID (called by Linux hook layer when first RPC is intercepted)
 void SetAccountId(uint32_t id);

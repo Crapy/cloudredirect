@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=CloudRedirect
+Name=CloudRedirect (Private)
 GenericName=Cloud Save Manager
 Comment=Steam Cloud redirection magic for Linux!
 Exec=cloud-redirect-ui-wrapper
-Icon=org.cloudredirect.CloudRedirect
+Icon=org.cloudredirect.CloudRedirect.Private
 Terminal=false
 Categories=Game;Utility;
 Keywords=steam;cloud;save;backup;sync;

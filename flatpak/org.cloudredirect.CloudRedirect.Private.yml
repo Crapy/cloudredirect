@@ -1,10 +1,9 @@
-app-id: org.cloudredirect.CloudRedirect
+app-id: org.cloudredirect.CloudRedirect.Private
 runtime: org.kde.Platform
 runtime-version: '6.10'
 sdk: org.kde.Sdk
 command: cloud-redirect-ui-wrapper
 separate-locales: false
-no-debuginfo: true
 
 finish-args:
   # Filesystem access for:
@@ -26,32 +25,43 @@ finish-args:
   - --talk-name=org.freedesktop.Flatpak
 
 modules:
-  # The cloud_redirect.so (32-bit) is for Steam hooking via LD_AUDIT.
-  # Steam is 32-bit, so the .so must be 32-bit to be loaded.
-  # The UI app copies it to ~/.local/share/SLSsteam/ during deployment.
+  # The Linux x86-64 library is loaded by the host Steam launcher via LD_PRELOAD.
+  # The CLI and library are validated and deployed together.
+  # The UI app copies it to ~/.local/share/CloudRedirect/ during deployment.
   - name: cloud-redirect-native
     buildsystem: simple
     build-commands:
       - install -Dm755 cloud_redirect.so /app/share/cloud_redirect/cloud_redirect.so
       - install -Dm755 cloud_redirect_cli /app/share/cloud_redirect/cloud_redirect_cli
-      - install -Dm644 cloudredirect.flatpakrepo /app/share/cloud_redirect/cloudredirect.flatpakrepo
+      - install -Dm644 LICENSE /app/share/licenses/cloudredirect/LICENSE
+      - install -Dm644 THIRD_PARTY_NOTICES.md /app/share/licenses/cloudredirect/THIRD_PARTY_NOTICES.md
+      - cp -a third_party native-licenses /app/share/licenses/cloudredirect/
     sources:
       - type: file
         path: cloud_redirect.so
-      # 32-bit CLI for the Migration page
+      # x86-64 CLI for the Migration page
       - type: file
         path: cloud_redirect_cli
       - type: file
-        path: cloudredirect.flatpakrepo
+        path: ../LICENSE
+      - type: file
+        path: ../THIRD_PARTY_NOTICES.md
+      - type: dir
+        path: ../third_party
+        dest: third_party
+      - type: dir
+        path: ../deps/install64/licenses
+        dest: native-licenses
 
   - name: cloud-redirect-ui
     buildsystem: cmake-ninja
-    no-debuginfo: true
     config-opts:
       # Version is read from Version.props (copied into the sandbox below) by
       # ui-linux/CMakeLists.txt. Do NOT hardcode CR_RELEASE_VERSION here -- it
       # overrides Version.props and drifts out of sync.
       - -DCMAKE_BUILD_TYPE=Release
+      - -DCR_PRIVATE_BUILD=ON
+      - -DCR_APP_ID=org.cloudredirect.CloudRedirect.Private
     sources:
       - type: dir
         path: ../ui-linux
@@ -62,9 +72,9 @@ modules:
         cat > /app/bin/cloud-redirect-ui-wrapper <<'EOF'
         #!/bin/bash
         # Path to bundled native binary for the deployer
-        # 32-bit .so for Steam hooking (deployed to ~/.local/share/SLSsteam/)
+        # x86-64 .so for Steam hooking (deployed to ~/.local/share/CloudRedirect/)
         export CR_BUNDLED_SO="/app/share/cloud_redirect/cloud_redirect.so"
-        # 32-bit CLI for cloud-provider migration (deployed alongside the .so).
+        # x86-64 CLI for cloud-provider migration (deployed alongside the .so).
         export CR_BUNDLED_CLI="/app/share/cloud_redirect/cloud_redirect_cli"
         exec /app/bin/cloud-redirect-ui "$@"
         EOF
@@ -73,19 +83,19 @@ modules:
   - name: desktop-file
     buildsystem: simple
     build-commands:
-      - install -Dm644 org.cloudredirect.CloudRedirect.desktop /app/share/applications/org.cloudredirect.CloudRedirect.desktop
-      - install -Dm644 org.cloudredirect.CloudRedirect.metainfo.xml /app/share/metainfo/org.cloudredirect.CloudRedirect.metainfo.xml
+      - install -Dm644 org.cloudredirect.CloudRedirect.Private.desktop /app/share/applications/org.cloudredirect.CloudRedirect.Private.desktop
+      - install -Dm644 org.cloudredirect.CloudRedirect.Private.metainfo.xml /app/share/metainfo/org.cloudredirect.CloudRedirect.Private.metainfo.xml
       - |
         for size in 16x16 32x32 48x48 64x64 128x128 256x256 512x512; do
           install -Dm644 "icons/${size}/apps/cloudredirect.png" \
-            "/app/share/icons/hicolor/${size}/apps/org.cloudredirect.CloudRedirect.png"
+            "/app/share/icons/hicolor/${size}/apps/org.cloudredirect.CloudRedirect.Private.png"
         done
       - gtk-update-icon-cache -f -t /app/share/icons/hicolor || true
     sources:
       - type: file
-        path: org.cloudredirect.CloudRedirect.desktop
+        path: org.cloudredirect.CloudRedirect.Private.desktop
       - type: file
-        path: org.cloudredirect.CloudRedirect.metainfo.xml
+        path: org.cloudredirect.CloudRedirect.Private.metainfo.xml
       - type: dir
         path: icons
         dest: icons

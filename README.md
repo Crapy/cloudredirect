@@ -2,7 +2,10 @@
 
 ""Steam Cloud"" for 'lua' games.
 
-**This the only official source for CloudRedirect. Any other websites are not operated by me or are otherwise endorsed by this project. At least one of those fake sites was actively distributing malware!**
+This is a private Linux64 compatibility fork of
+[crghofficial/cloudredirect](https://github.com/crghofficial/cloudredirect),
+based on upstream commit `4e81e492e4678c1d907fbeaef2625846f6afaad8`.
+It retains upstream history and the MIT license; it is not an official upstream release.
 
 > ****This software is experimental and under active development.**** The underlying techniques are fairly insane. What this software tries to do is nuts to attempt. This software could damage your save files and probably will! It could overwrite your saves, cause weird conflicts, make your saves disappear, make you cry. Back up any saves you care about before using this software.
 
@@ -53,16 +56,34 @@ That's it. Go launch Steam and watch the magic.
 
 ## Usage (Linux)
 
-Edit your SLSsteam config, set DisableCloud to No. 
+This private build targets the 64-bit Linux Steam client. Install the native
+archive produced by the Linux build below, with Steam closed. Python 3 is
+required by the installer. Existing Headcrab injection paths remain usable;
+the installer does not download or downgrade Steam.
 
+The verified binding profile is Steam build `1794424036`, with `steamclient.so`
+ELF build ID `4deee2e046585841fb7bbc19a90e4286754be04a`. Other builds are rejected
+before hooks are installed. A Steam update may require a new verified profile;
+see [binding evidence](docs/linux64-bindings.md) and
+[Deck verification](docs/deck-verification.md).
 
-```curl -fsSL headcrab.pages.dev | bash```
+Live Steam Deck checks with Deep Rock Galactic: Survivor verified Google Drive
+save roundtrips by SHA-256, explicit RemoteStorage write/read/delete, playtime
+updates, Gaming Mode, and suspend/resume. Existing statistics and achievement
+data were preserved; a newly earned achievement and every statistic merge type
+have not been demonstrated. The verification record identifies the exact tested
+binary. That candidate has a confirmed Steam shutdown abort during hook teardown;
+the fix, rebuilt packages and live shutdown regression check are still pending.
 
-Open the CloudRedirect app, sign into a provider.
+Set `DisableCloud: No` in the SLSsteam config and list the games to sync under
+`AdditionalApps`. Use the private CloudRedirect companion app to configure
+your provider, then restart Steam. Its deployment status and the CLI
+`cloud_redirect_cli --diagnose --json` command distinguish files installed
+on disk from hooks loaded in Steam.
 
-Edit your SLS config. The games you want to sync must be specified under AdditionalApps in your SLS config. This requirement will go away in the future. 
-
-Now launch Steam and watch your games sync!
+The upstream Headcrab installer currently pins an older CloudRedirect binary.
+Running it again can overwrite this build. Keep the archive and printed
+rollback command so the native library and CLI can be restored as a matched pair.
 
 ## Building from source (Windows)
 
@@ -84,15 +105,61 @@ Or don't build it? Building Windows apps is pain.
 
 ## Building from source (Linux)
 
-Oooooh boy. Yeah. Have fun. 
+Current Linux Steam uses a 64-bit client. The old 32-bit library cannot load
+into it, and recompiling the old hooks with `-m64` is not sufficient: the
+client's internal structures and instructions also changed.
 
-You need to build against glibc 2.31 or older. Ubuntu 20.04 would work, if you dislike yourself. There's also an ancient version of Fedora that fits the bill. Or Debian 11. Distrobox is the way, here. Don't even bother trying to build under whatever distro you daily, you'll wind up fighting it for no reason. Distrobox exists for a reason. 
+Use Docker with Linux containers, Bash, and Git. On Windows, run the following
+from WSL with Docker Desktop's WSL integration enabled:
 
-If you are building under Ubuntu 20.04, GCC 12 is needed along with the 32-bit multilib stuff. System cmake is ancient garbage, you'll have to update it.
+```bash
+bash scripts/build-linux64.sh
+```
 
-Then specify -DLINUX_32BIT=ON and wham bam.
+This builds inside a digest-pinned Valve Steam Runtime 3 SDK (glibc 2.31),
+checks the SHA-256 of Frida Gum 17.26.2, curl 8.23.0, and OpenSSL 3.5.9,
+builds static dependencies with hidden symbols, runs CTest, and packages
+`dist/cloudredirect-linux-x86_64.tar.gz`. It also checks the resulting ELF
+architecture and glibc requirement. Set `CR_BUILD_JOBS=8` to adjust parallelism.
+Downloads and build outputs are ignored by Git; no Steam binaries or cloud
+credentials belong in the repository.
 
-Isn't building for weird distros _fun?_
+The archive contains a matched `cloud_redirect.so` / `cloud_redirect_cli`
+pair, its installer, checksums, and dependency licenses. For an existing
+Headcrab installation, extract it on the Deck and run:
+
+```bash
+bash install-linux64.sh --artifacts .
+```
+
+Keep Steam closed during deployment. The installer preserves provider settings
+and save data. Restart Steam afterward and use `cloud_redirect_cli --diagnose --json`
+to check loading; a launcher's printed "Loaded" message alone does not verify hooks.
+Do not rerun an upstream installer that replaces the custom library with its
+older release.
+
+This Linux port supports x86_64 Steam only. CMake rejects 32-bit toolchains and
+`-DLINUX_32BIT=ON` rather than producing a library for the wrong Steam client.
+
+The companion Flatpak uses the separate application ID
+`org.cloudredirect.CloudRedirect.Private`. After the native build, copy the
+matched pair and build on a native Linux filesystem (Flatpak Builder does not
+support a Windows/WSL shared mount):
+
+```bash
+cp build-linux64/cloud_redirect.so build-linux64/cloud_redirect_cli flatpak/
+bash flatpak/build.sh
+flatpak build-bundle ~/.local/share/flatpak/repo dist/cloudredirect-private.flatpak org.cloudredirect.CloudRedirect.Private
+```
+
+The script checks for Flatpak Builder and KDE runtime/SDK 6.10. This private
+variant disables upstream binary replacement.
+
+This checkout retains upstream history and its MIT license. The `upstream`
+remote is configured for fetching with pushes disabled; no `origin` is set.
+After creating your private GitHub repository, add its URL as `origin` and push
+this branch. Do not add dependency caches, build outputs, Steam binaries,
+credentials or save backups to Git.
 
 ## Contibuting
 

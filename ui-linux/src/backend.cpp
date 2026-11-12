@@ -1,5 +1,6 @@
 #include "backend.h"
 #include "utils.h"
+#include "deployment_utils.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -25,6 +26,10 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cerrno>
+
+#ifndef CR_PRIVATE_BUILD
+#define CR_PRIVATE_BUILD 1
+#endif
 
 // Defined below; used by loadConfig() before its definition.
 static bool r2CredentialsValid(const QString &path);
@@ -1938,6 +1943,7 @@ bool Backend::saveS3Credentials(const QString &accessKeyId,
 
 bool Backend::shouldOfferAutoUpdates() const
 {
+    if (CR_PRIVATE_BUILD) return false;
     // Only relevant inside a Flatpak
     if (!QFile::exists("/.flatpak-info"))
         return false;
@@ -1968,6 +1974,7 @@ bool Backend::shouldOfferAutoUpdates() const
 
 void Backend::enableAutoUpdates()
 {
+    if (CR_PRIVATE_BUILD) return;
     QString repoFile = flatpakRepoDescriptorPath();
     if (!QFile::exists(repoFile)) {
         fprintf(stderr, "[Backend] Flatpak repo descriptor missing; not adding update remote\n");
@@ -2040,6 +2047,7 @@ static QString runFlatpakHostCommand(const QStringList &args, int timeoutMs = 15
 
 void Backend::checkForFlatpakUpdate()
 {
+    if (CR_PRIVATE_BUILD) return;
     // Only relevant inside or alongside a Flatpak install
     QString remotes = runFlatpakHostCommand({"remote-list", "--user", "--columns=name"});
     if (!remotes.contains("cloudredirect"))
@@ -2060,18 +2068,9 @@ void Backend::checkForFlatpakUpdate()
 
     // Compare versions: only notify if remote is strictly newer
     QString current = QCoreApplication::applicationVersion();
-    auto parseVer = [](const QString &v) -> QList<int> {
-        // Strip prerelease suffix (e.g. "-TEST4") for comparison
-        QString base = v.section('-', 0, 0);
-        QList<int> parts;
-        for (const QString &p : base.split('.'))
-            parts.append(p.toInt());
-        while (parts.size() < 3) parts.append(0);
-        return parts;
-    };
-
-    QList<int> rv = parseVer(remoteVersion);
-    QList<int> cv = parseVer(current);
+    const QList<int> rv = DeploymentUtils::releaseVersion(remoteVersion);
+    const QList<int> cv = DeploymentUtils::releaseVersion(current);
+    if (rv.size() != 3 || cv.size() != 3) return;
     bool remoteNewer = false;
     for (int i = 0; i < 3; ++i) {
         if (rv[i] > cv[i]) { remoteNewer = true; break; }
@@ -2084,6 +2083,10 @@ void Backend::checkForFlatpakUpdate()
 
 void Backend::applyFlatpakUpdate()
 {
+    if (CR_PRIVATE_BUILD) {
+        emit flatpakUpdateCompleted(false);
+        return;
+    }
     QString output = runFlatpakHostCommand({"update", "--user", "-y", "org.cloudredirect.CloudRedirect"}, 120000);
     bool ok = (output.contains("org.cloudredirect.CloudRedirect") && !output.contains("error:"));
     emit flatpakUpdateCompleted(ok);
@@ -2167,50 +2170,34 @@ QVariantMap Backend::checkProviderCredentials(const QString &provider) const
     return out;
 }
 
-// Locate the deployed CLI (crDataDir()/cloud_redirect_cli). It's a 32-bit
-// binary run on the host via flatpak-spawn, so resolve the host path.
+// Locate the deployed Linux x86-64 CLI (crDataDir()/cloud_redirect_cli). The
+// binary runs on the host via flatpak-spawn, so resolve the host path.
 QString Backend::cliExecutablePath() const
 {
     QString deployed = crDataDir() + "/cloud_redirect_cli";
-    if (QFile::exists(deployed))
+    if (DeploymentUtils::isLinuxX64Elf(deployed, false) &&
+        DeploymentUtils::isLinuxX64Elf(crDataDir() + "/cloud_redirect.so", true))
         return deployed;
 
     // Not deployed; outside a flatpak, try local candidates.
     if (!inFlatpak()) {
         const QString bundledEnv = qEnvironmentVariable("CR_BUNDLED_CLI");
-        if (!bundledEnv.isEmpty() && QFile::exists(bundledEnv))
+        if (!bundledEnv.isEmpty() && DeploymentUtils::isLinuxX64Elf(bundledEnv, false) &&
+            DeploymentUtils::isLinuxX64Elf(QFileInfo(bundledEnv).absolutePath() + "/cloud_redirect.so", true))
             return bundledEnv;
         const QStringList candidates = {
             QCoreApplication::applicationDirPath() + "/cloud_redirect_cli",
             xdgDataHome() + "/cloud_redirect/cloud_redirect_cli",
         };
         for (const QString &c : candidates) {
-            if (QFile::exists(c))
+            if (DeploymentUtils::isLinuxX64Elf(c, false) &&
+                DeploymentUtils::isLinuxX64Elf(QFileInfo(c).absolutePath() + "/cloud_redirect.so", true))
                 return c;
         }
     }
 
-    // Auto-deploy: if a bundled source exists, copy it to the data dir now.
-    QString source;
-    const QString bundledEnv = qEnvironmentVariable("CR_BUNDLED_CLI");
-    if (!bundledEnv.isEmpty() && QFile::exists(bundledEnv))
-        source = bundledEnv;
-    else if (QFile::exists(QCoreApplication::applicationDirPath() + "/cloud_redirect_cli"))
-        source = QCoreApplication::applicationDirPath() + "/cloud_redirect_cli";
-    else if (QFile::exists("/app/share/cloud_redirect/cloud_redirect_cli"))
-        source = "/app/share/cloud_redirect/cloud_redirect_cli";
-
-    if (!source.isEmpty()) {
-        QDir().mkpath(crDataDir());
-        if (QFile::copy(source, deployed)) {
-            QFile::setPermissions(deployed,
-                QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
-                QFileDevice::ReadGroup | QFileDevice::ExeGroup |
-                QFileDevice::ReadOther | QFileDevice::ExeOther);
-            return deployed;
-        }
-    }
-
+    // Native artifacts are deployed as one validated pair from Setup. Never
+    // silently replace only the CLI while the old library remains installed.
     return QString();
 }
 
@@ -2221,7 +2208,9 @@ void Backend::cliLaunch(const QString &cliPath, const QStringList &cliArgs,
 {
     if (inFlatpak()) {
         program = "flatpak-spawn";
-        args = QStringList{"--host", cliPath} + cliArgs;
+        args = QStringList{"--host", "--env=HOME=" + realHomePath(),
+                           "--env=XDG_CONFIG_HOME=" + xdgConfigHome(),
+                           "--env=XDG_DATA_HOME=" + xdgDataHome(), cliPath} + cliArgs;
     } else {
         program = cliPath;
         args = cliArgs;

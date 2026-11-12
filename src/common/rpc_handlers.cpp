@@ -45,22 +45,24 @@ namespace CloudIntercept {
 // per-app upload batch tracking -- state lives in batch_tracker.cpp
 
 static std::mutex g_conflictMutex;
-static std::unordered_set<uint32_t> g_conflictKeepLocal;
+static std::unordered_set<uint64_t> g_conflictKeepLocal;
 
 void RecordConflictResolution(uint32_t appId, bool choseLocal) {
+    const uint64_t key = (static_cast<uint64_t>(GetAccountId()) << 32) | appId;
     std::lock_guard<std::mutex> lock(g_conflictMutex);
     if (choseLocal) {
-        g_conflictKeepLocal.insert(appId);
+        g_conflictKeepLocal.insert(key);
         LOG("[NS] ConflictResolution app=%u: user chose keep-local, will skip pre-restore", appId);
     } else {
-        g_conflictKeepLocal.erase(appId);
+        g_conflictKeepLocal.erase(key);
         LOG("[NS] ConflictResolution app=%u: user chose keep-cloud", appId);
     }
 }
 
 bool ConsumeConflictLocalChoice(uint32_t appId) {
+    const uint64_t key = (static_cast<uint64_t>(GetAccountId()) << 32) | appId;
     std::lock_guard<std::mutex> lock(g_conflictMutex);
-    return g_conflictKeepLocal.erase(appId) > 0;
+    return g_conflictKeepLocal.erase(key) > 0;
 }
 
 // Per-(account,app) cleanNames with confirmed-present remotecache.vdf rows.

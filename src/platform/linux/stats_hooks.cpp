@@ -17,7 +17,7 @@ void SetProtobufHelpers(SerializeFn serialize, ParseFn parse) {
     g_parse = std::move(parse);
 }
 
-bool TryHandleGetUserStats(const char* methodName, void* request, void* response, int* flags) {
+bool TryHandleGetUserStats(const char* methodName, void* request, void* response, int* flags, uint32_t accountId) {
     if (!methodName || !g_serialize || !g_parse) return false;
     if (strcmp(methodName, StatsHandlers::RPC_GET_USER_STATS) != 0) return false;
     if (!MetadataSync::syncAchievements.load(std::memory_order_relaxed)) return false;
@@ -32,7 +32,7 @@ bool TryHandleGetUserStats(const char* methodName, void* request, void* response
     if (auto* f = PB::FindField(reqFields, 2)) appId = (uint32_t)f->varintVal;
     if (appId == 0 || !CloudIntercept::IsNamespaceApp(appId)) return false;
 
-    auto res = StatsHandlers::HandleGetUserStats(appId, reqFields);
+    auto res = StatsHandlers::HandleGetUserStats(appId, reqFields, accountId);
     if (res.body.Size() == 0) {
         LOG("[Stats] GetUserStats app=%u: store returned empty -> passthrough", appId);
         return false;
@@ -49,7 +49,7 @@ bool TryHandleGetUserStats(const char* methodName, void* request, void* response
     return true;
 }
 
-void MergeLastPlayedTimes(const char* methodName, void* request, void* response) {
+void MergeLastPlayedTimes(const char* methodName, void* request, void* response, uint32_t accountId) {
     if (!methodName || !g_serialize || !g_parse) return;
     if (strcmp(methodName, StatsHandlers::RPC_GET_LAST_PLAYED) != 0) return;
     if (!MetadataSync::syncPlaytime.load(std::memory_order_relaxed)) return;
@@ -62,7 +62,7 @@ void MergeLastPlayedTimes(const char* methodName, void* request, void* response)
             reqFields = PB::Parse(reqBytes.data(), reqBytes.size());
     }
 
-    auto ours = StatsHandlers::HandleGetLastPlayedTimes(reqFields);
+    auto ours = StatsHandlers::HandleGetLastPlayedTimes(reqFields, accountId);
     if (ours.body.Size() == 0) return;
 
     // Keep the server's response verbatim and append our games[] (field 1, each

@@ -128,6 +128,8 @@ else()
         src/platform/linux/http_util.cpp
         src/platform/linux/platform_linux.cpp
         src/platform/linux/file_util.cpp
+        src/platform/linux/linux64_profile.cpp
+        src/platform/linux/runtime_status.cpp
     )
 endif()
 
@@ -173,70 +175,35 @@ if(WIN32)
 else()
     target_include_directories(cloud_redirect PRIVATE src/platform/linux)
     target_link_libraries(cloud_redirect PRIVATE dl pthread)
-    # Steam on Linux is 32-bit; use LINUX_32BIT=ON when cross-compiling on 64-bit host
-    # Match Steam's pre-C++11 ABI
+    if(LINUX_32BIT OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR
+       NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
+        message(FATAL_ERROR "This Linux build supports x86_64 Steam only. Use a 64-bit toolchain and remove LINUX_32BIT=ON.")
+    endif()
+    # Steam's Linux64 transport retains the pre-C++11 string ABI.
     target_compile_definitions(cloud_redirect PRIVATE _GLIBCXX_USE_CXX11_ABI=0 _FILE_OFFSET_BITS=64)
     target_compile_options(cloud_redirect PRIVATE -fvisibility=hidden)
     set_target_properties(cloud_redirect PROPERTIES C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden)
-    if(LINUX_32BIT)
-        target_compile_options(cloud_redirect PRIVATE -m32)
-        target_link_options(cloud_redirect PRIVATE -m32)
-
-        if(NOT DEFINED DEPS32_PREFIX)
-            set(DEPS32_PREFIX "${CMAKE_SOURCE_DIR}/deps/install32")
-        endif()
-        set(DEPS32 "${DEPS32_PREFIX}")
-        target_include_directories(cloud_redirect PRIVATE "${DEPS32}/include")
-        target_link_libraries(cloud_redirect PRIVATE
-            "${DEPS32}/lib/libcurl.a"
-            "${DEPS32}/lib/libssl.a"
-            "${DEPS32}/lib/libcrypto.a"
-        )
-        # Hide static curl/OpenSSL symbols so they can't be interposed.
-        target_link_options(cloud_redirect PRIVATE -Wl,--exclude-libs,ALL)
-        target_link_libraries(cloud_redirect PRIVATE atomic)
-        # Fix multilib include path for i686 libstdc++ headers on Fedora
-        # Try to detect GCC version for correct path
-        execute_process(
-            COMMAND ${CMAKE_CXX_COMPILER} -dumpversion
-            OUTPUT_VARIABLE GCC_VERSION
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-        )
-        string(REGEX MATCH "^[0-9]+" GCC_MAJOR "${GCC_VERSION}")
-        target_include_directories(cloud_redirect SYSTEM BEFORE PRIVATE
-            /usr/include/c++/${GCC_MAJOR}/i686-redhat-linux
-        )
-    elseif(CMAKE_SIZEOF_VOID_P EQUAL 4)
-        # Cross-compiling 32-bit on 64-bit: find the multilib atomic
-        find_library(LIBATOMIC_32 NAMES atomic
-            PATHS /usr/lib/gcc/x86_64-redhat-linux/16/32
-                  /usr/lib/gcc/x86_64-redhat-linux/14/32
-                  /usr/lib/gcc/x86_64-linux-gnu/13/32
-                  /usr/lib/gcc/x86_64-linux-gnu/12/32
-                  /usr/lib/gcc/x86_64-linux-gnu/11/32
-                  /usr/lib/i386-linux-gnu
-                  /usr/lib32
-            NO_DEFAULT_PATH)
-        if(LIBATOMIC_32)
-            target_link_libraries(cloud_redirect PRIVATE ${LIBATOMIC_32})
-        else()
-            target_link_libraries(cloud_redirect PRIVATE atomic)
-        endif()
-    endif()
+    include(cmake/Linux64Dependencies.cmake)
+    target_link_libraries(cloud_redirect PRIVATE CloudRedirect::NativeHttp Frida::Gum)
+    # Embedded dependencies must not bind to, or export symbols into, Steam.
+    target_link_options(cloud_redirect PRIVATE -Wl,--exclude-libs,ALL -Wl,-z,defs
+        "-Wl,--version-script=${CMAKE_SOURCE_DIR}/cmake/linux-exports.map")
+    set_property(TARGET cloud_redirect APPEND PROPERTY LINK_DEPENDS
+        "${CMAKE_SOURCE_DIR}/cmake/linux-exports.map")
     # Strip in release
     if(CMAKE_BUILD_TYPE STREQUAL "Release")
         target_link_options(cloud_redirect PRIVATE -s)
     endif()
 
-    # CLI wrapper (32-bit loader for cloud_redirect.so)
+    # CLI and library must have the same architecture.
     add_executable(cloud_redirect_cli
         src/platform/linux/cli_main.cpp
+        src/platform/linux/diagnose.cpp
+        src/platform/linux/runtime_status.cpp
+        src/common/json.cpp
     )
+    target_include_directories(cloud_redirect_cli PRIVATE src/common src/platform/linux)
     target_link_libraries(cloud_redirect_cli PRIVATE dl)
-    if(LINUX_32BIT)
-        target_compile_options(cloud_redirect_cli PRIVATE -m32)
-        target_link_options(cloud_redirect_cli PRIVATE -m32)
-    endif()
     add_dependencies(cloud_redirect_cli cloud_redirect)
     if(CMAKE_BUILD_TYPE STREQUAL "Release")
         target_link_options(cloud_redirect_cli PRIVATE -s)
@@ -389,14 +356,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_native_tests.cpp)
             src/platform/linux/token_store_linux.cpp
         )
         target_link_libraries(cloud_storage_staging_tests PRIVATE pthread dl)
-        if(LINUX_32BIT)
-            target_include_directories(cloud_storage_staging_tests PRIVATE "${DEPS32}/include")
-            target_link_libraries(cloud_storage_staging_tests PRIVATE
-                "${DEPS32}/lib/libcurl.a"
-                "${DEPS32}/lib/libssl.a"
-                "${DEPS32}/lib/libcrypto.a"
-            )
-        endif()
+        target_link_libraries(cloud_storage_staging_tests PRIVATE CloudRedirect::NativeHttp)
     endif()
     add_test(NAME cloud_storage_staging_tests COMMAND cloud_storage_staging_tests)
 
@@ -487,6 +447,88 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/pending_ops_journal_tests.cpp
 endif()
 
 # ── UI (Windows only) ───────────────────────────────────────────────────
+
+if(TARGET Frida::Gum AND EXISTS "${CMAKE_SOURCE_DIR}/tests/linux64_stats_hooks_tests.cpp")
+    add_executable(linux64_stats_hooks_tests
+        tests/linux64_stats_hooks_tests.cpp
+        src/platform/linux/gamesplayed_hook.cpp
+        src/platform/linux/live_playtime.cpp
+        src/common/protobuf.cpp)
+    target_include_directories(linux64_stats_hooks_tests PRIVATE src/common src/platform/linux)
+    target_compile_definitions(linux64_stats_hooks_tests PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+    target_compile_options(linux64_stats_hooks_tests PRIVATE -UNDEBUG)
+    target_link_libraries(linux64_stats_hooks_tests PRIVATE Frida::Gum)
+    add_test(NAME linux64_stats_hooks_tests COMMAND linux64_stats_hooks_tests)
+endif()
+
+if(TARGET Frida::Gum AND EXISTS "${CMAKE_SOURCE_DIR}/tests/linux64_core_tests.cpp")
+    add_executable(linux64_core_tests
+        tests/linux64_core_tests.cpp
+        src/platform/linux/linux64_profile.cpp
+        src/platform/linux/vtable_hook.cpp)
+    target_include_directories(linux64_core_tests PRIVATE src/common src/platform/linux)
+    target_compile_definitions(linux64_core_tests PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+    target_compile_options(linux64_core_tests PRIVATE -UNDEBUG)
+    target_link_libraries(linux64_core_tests PRIVATE Frida::Gum)
+    add_test(NAME linux64_core_tests COMMAND linux64_core_tests)
+endif()
+
+if(UNIX AND EXISTS "${CMAKE_SOURCE_DIR}/tests/linux_installer_tests.py")
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME linux_installer_tests
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/linux_installer_tests.py")
+    add_test(NAME linux_cli_smoke
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/linux_cli_smoke.py"
+        "$<TARGET_FILE:cloud_redirect_cli>")
+endif()
+
+if(TARGET Frida::Gum AND EXISTS "${CMAKE_SOURCE_DIR}/tests/stats_account_switch_tests.cpp")
+    add_executable(stats_account_switch_tests
+        tests/stats_account_switch_tests.cpp
+        src/common/stats_store.cpp
+        src/common/stats_handlers.cpp
+        src/common/protobuf.cpp
+        src/common/json.cpp
+        src/common/vdf.cpp
+        src/common/metadata_sync.cpp
+        src/platform/linux/platform_linux.cpp)
+    target_include_directories(stats_account_switch_tests PRIVATE src/common src/platform/linux)
+    target_compile_definitions(stats_account_switch_tests PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+    target_compile_options(stats_account_switch_tests PRIVATE -UNDEBUG)
+    target_link_libraries(stats_account_switch_tests PRIVATE pthread dl)
+    add_test(NAME stats_account_switch_tests COMMAND stats_account_switch_tests)
+endif()
+
+if(UNIX AND EXISTS "${CMAKE_SOURCE_DIR}/tests/linux64_account_context_tests.cpp")
+    add_executable(linux64_account_context_tests
+        tests/linux64_account_context_tests.cpp
+        src/platform/linux/cloud_intercept.cpp)
+    target_include_directories(linux64_account_context_tests PRIVATE src/common src/platform/linux)
+    target_compile_definitions(linux64_account_context_tests PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+    target_compile_options(linux64_account_context_tests PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
+    target_link_options(linux64_account_context_tests PRIVATE -Wl,--gc-sections)
+    target_link_libraries(linux64_account_context_tests PRIVATE pthread dl)
+    add_test(NAME linux64_account_context_tests COMMAND linux64_account_context_tests)
+endif()
+
+if(UNIX)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    foreach(probe_test remote_storage_probe_context_tests stats_store_probe_context_tests)
+        if(EXISTS "${CMAKE_SOURCE_DIR}/tests/${probe_test}.py")
+            add_test(NAME ${probe_test}
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/${probe_test}.py")
+            set_tests_properties(${probe_test} PROPERTIES ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}")
+        endif()
+    endforeach()
+    # Explicit targets for optional live probes; never part of the native payload
+    # or the default build. CTest exercises their guards using synthetic SDKs.
+    add_executable(remote_storage_probe EXCLUDE_FROM_ALL tools/remote-storage-probe.cpp)
+    add_executable(stats_store_probe EXCLUDE_FROM_ALL tools/stats-store-probe.cpp)
+    set_target_properties(remote_storage_probe PROPERTIES OUTPUT_NAME remote-storage-probe)
+    set_target_properties(stats_store_probe PROPERTIES OUTPUT_NAME stats-store-probe)
+    target_link_libraries(remote_storage_probe PRIVATE dl pthread)
+    target_link_libraries(stats_store_probe PRIVATE dl pthread)
+endif()
 
 if(WIN32)
     # The csproj expects the DLL/CLI at ../build/Release/; copy from the actual

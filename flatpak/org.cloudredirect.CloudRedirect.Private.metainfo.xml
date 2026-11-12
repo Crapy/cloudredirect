@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>org.cloudredirect.CloudRedirect</id>
+  <id>org.cloudredirect.CloudRedirect.Private</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
-  <name>CloudRedirect</name>
+  <name>CloudRedirect (Private)</name>
   <summary>Steam Cloud redirection magic for Linux!</summary>
   
   <description>
@@ -13,9 +13,9 @@
     </p>
   </description>
   
-  <icon type="stock">org.cloudredirect.CloudRedirect</icon>
+  <icon type="stock">org.cloudredirect.CloudRedirect.Private</icon>
   
-  <launchable type="desktop-id">org.cloudredirect.CloudRedirect.desktop</launchable>
+  <launchable type="desktop-id">org.cloudredirect.CloudRedirect.Private.desktop</launchable>
   
   <url type="homepage">https://github.com/crghofficial/cloudredirect</url>
   <url type="bugtracker">https://github.com/crghofficial/cloudredirect/issues</url>

@@ -19,6 +19,7 @@
 #include "json.h"
 #include "log.h"
 #include "xdg.h"
+#include "linux64_profile.h"
 
 #include <cstring>
 #include <climits>
@@ -26,15 +27,13 @@
 #include <atomic>
 #include <mutex>
 #include <optional>
-#include <setjmp.h>
-#include <signal.h>
 #include <thread>
 #include <vector>
 #include <unistd.h>
 #include <chrono>
 #include <condition_variable>
 
-// 32-bit Linux cdecl: all args on stack
+// Verified SysV AMD64 transport signatures for Linux64 profile 1794424036.
 using BYieldingSend_t     = int(*)(void* pThis, const char* method, void* req, void* resp, int* flags);
 using NotificationDirect_t = int(*)(void* pThis, const char* method, void* body, int* flags);
 using SyncSend2_t         = int(*)(void* pThis, const char* method, void* buf, unsigned int bufLen, void* resp, int* flags);
@@ -44,9 +43,18 @@ static std::atomic<NotificationDirect_t> g_origNotificationDirect{nullptr};
 static std::atomic<SyncSend2_t>          g_origSyncSend2{nullptr};
 
 static std::atomic<bool> g_initialized{false};
+static std::atomic<bool> g_enabled{false};
 static std::atomic<bool> g_shuttingDown{false};
 static std::atomic<int>  g_hookRefCount{0};
 static std::atomic<bool> g_statsSyncEnabled{true}; // set false by config before any stats init
+static std::atomic<bool> g_seedRequested{false};
+
+static uint32_t PrepareSendAccount(void* cmInterface);
+static uint32_t PrepareTransportAccount(void* transport);
+static std::mutex& AccountMutex() {
+    static auto* mutex = new std::mutex;
+    return *mutex;
+}
 
 // Tracked (not detached) playtime poller; joined at shutdown to avoid UAF on torn-down statics.
 static std::thread g_cloudPollerThread;
@@ -81,164 +89,69 @@ public:
     }
 };
 
-// CProtoBufMsg vtable layout on 32-bit GCC Linux (google::protobuf::MessageLite):
-//   slot[5]  (+20): Clear()
-//   slot[9]  (+36): ByteSizeLong() -> int
-//   slot[10] (+40): GetCachedSize() -> int
+// CProtoBufMsg vtable layout on Linux64 (google::protobuf::MessageLite):
+//   slot[5]  (+40): Clear()
+//   slot[9]  (+72): ByteSizeLong() -> size_t
+//   slot[10] (+80): GetCachedSize() -> int
 //
-// Standalone functions found by signature scan:
+// Standalone functions validated against the exact Linux64 build profile:
 //   SerializeToArray(msg, buffer) -> uint8_t* (end pointer)
-//   ParseFromArray(msg, data, len) -> int (success)
+//   ParseFromArray(msg, data, len) -> bool (adapted to int for StatsHooks)
 
 using SerializeToArray_t = void*(*)(void* msg, void* buffer);
 using ParseFromArray_t   = int(*)(void* msg, const void* data, int len);
 
 static SerializeToArray_t g_serializeToArray = nullptr;
 static ParseFromArray_t   g_parseFromArray   = nullptr;
-
-static sigjmp_buf g_protoJmpBuf;
-static volatile sig_atomic_t g_inProtoCall = 0;
-
-static void ProtoCrashHandler(int sig) {
-    if (g_inProtoCall) {
-        siglongjmp(g_protoJmpBuf, sig);
-    }
-    raise(sig);
-}
-
-class ProtoCrashGuard {
-public:
-    ProtoCrashGuard() {
-        struct sigaction sa = {};
-        sa.sa_handler = ProtoCrashHandler;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = SA_RESETHAND;
-        sigaction(SIGSEGV, &sa, &m_oldSegv);
-        sigaction(SIGBUS, &sa, &m_oldBus);
-        g_inProtoCall = 1;
-    }
-
-    ~ProtoCrashGuard() {
-        g_inProtoCall = 0;
-        sigaction(SIGSEGV, &m_oldSegv, nullptr);
-        sigaction(SIGBUS, &m_oldBus, nullptr);
-    }
-
-private:
-    struct sigaction m_oldSegv = {};
-    struct sigaction m_oldBus = {};
-};
-
-// Signature patterns for runtime resolution
-//
-// SerializeToArray (33 bytes total):
-//   55 89 e5 53 83 ec 10 8b 5d 08 8b 03 53 ff 50 28
-//   push ebp; mov ebp,esp; push ebx; sub esp,0x10; mov ebx,[ebp+8]; mov eax,[ebx]; push ebx; call [eax+0x28]
-//
-// ParseFromArray (first 9 bytes before PIC thunk call):
-//   55 89 e5 57 56 53 83 ec 0c
-//   push ebp; mov ebp,esp; push edi; push esi; push ebx; sub esp,0xC
-//   Then: e8 xx xx xx xx (call __x86.get_pc_thunk.bx)
-//   Then: 81 c3 xx xx xx xx (add ebx, offset)
-//   Then at +0x14: mov eax,[ebp+8]  => 8b 45 08
-//   Then at +0x17: mov edx,[ebp+10h] => 8b 55 10
-//   Then at +0x1a: mov esi,[ebp+0Ch] => 8b 75 0c
-//   Then at +0x1d: test edx,edx      => 85 d2
-//   Then at +0x1f: jns short          => 79 xx
-
-static const uint8_t kSerializeSig[] = {
-    0x55, 0x89, 0xE5, 0x53, 0x83, 0xEC, 0x10,
-    0x8B, 0x5D, 0x08, 0x8B, 0x03, 0x53, 0xFF, 0x50, 0x28
-};
-
-// ParseFromArray: match the prologue + arg loads after PIC fixup
-// We match: 55 89 e5 57 56 53 83 ec 0c (prologue)
-// Then skip the PIC thunk (e8 + 4 bytes + add ebx + 4 bytes = 11 bytes)
-// Then match: 8b 45 08 8b 55 10 8b 75 0c 85 d2 79
-static const uint8_t kParsePrologue[] = {
-    0x55, 0x89, 0xE5, 0x57, 0x56, 0x53, 0x83, 0xEC, 0x0C
-};
-static const uint8_t kParseArgLoads[] = {
-    0x8B, 0x45, 0x08, 0x8B, 0x55, 0x10, 0x8B, 0x75, 0x0C, 0x85, 0xD2, 0x79
-};
-
-static void* ScanForPattern(void* base, size_t size, const uint8_t* pattern, size_t patLen) {
-    const uint8_t* p = (const uint8_t*)base;
-    const uint8_t* end = p + size - patLen;
-    for (; p <= end; ++p) {
-        if (memcmp(p, pattern, patLen) == 0) return (void*)p;
-    }
-    return nullptr;
+using NativeParseFromArray_t = bool(*)(void*, const void*, int);
+static NativeParseFromArray_t g_nativeParseFromArray = nullptr;
+static int ParseFromArray64(void* message, const void* bytes, int length) {
+    return g_nativeParseFromArray && g_nativeParseFromArray(message, bytes, length) ? 1 : 0;
 }
 
 bool CloudHooks::ResolveProtobufHelpers(void* steamclientBase, size_t steamclientSize) {
-    // Find SerializeToArray by its unique 16-byte signature
-    void* serialize = ScanForPattern(steamclientBase, steamclientSize, kSerializeSig, sizeof(kSerializeSig));
-    if (serialize) {
-        g_serializeToArray = (SerializeToArray_t)serialize;
-        LOG("[Hook] Found SerializeToArray at %p", serialize);
-    } else {
-        LOG("[Hook] ERROR: SerializeToArray not found by signature");
-    }
+    if (!Linux64::ValidateBuild(reinterpret_cast<uintptr_t>(steamclientBase), steamclientSize)) return false;
+    static const unsigned char serializePrefix[] = {0x48,0x83,0xec,0x18,0x48,0x8b,0x07};
+    static const unsigned char parsePrefix[] = {0x41,0x55,0x41,0x54,0x55,0x48,0x63,0xea,0x48,0x85,0xed};
+    if (!Linux64::Match(0x297933e, serializePrefix, sizeof(serializePrefix)) ||
+        !Linux64::Match(0x297929e, parsePrefix, sizeof(parsePrefix))) return false;
+    g_serializeToArray = reinterpret_cast<SerializeToArray_t>(Linux64::Resolve(0x297933e));
+    g_nativeParseFromArray = reinterpret_cast<NativeParseFromArray_t>(Linux64::Resolve(0x297929e));
+    g_parseFromArray = &ParseFromArray64;
+    LOG("[Hook] Validated Linux64 protobuf serializer/parser and size_t ByteSizeLong ABI");
+    return g_serializeToArray && g_nativeParseFromArray;
 
-    // Find ParseFromArray by prologue + arg loads at offset +0x14
-    if (steamclientSize < 0x30) {
-        LOG("[Hook] ERROR: steamclient too small (%zu bytes) for signature scan", steamclientSize);
-        return false;
-    }
-    const uint8_t* p = (const uint8_t*)steamclientBase;
-    const uint8_t* end = p + steamclientSize - 0x30;
-    void* parseFound = nullptr;
-    for (; p <= end; ++p) {
-        if (memcmp(p, kParsePrologue, sizeof(kParsePrologue)) != 0) continue;
-        // Check arg loads at offset +0x14 (after PIC thunk: e8 + 4 + add ebx + 4 = 11 bytes after prologue)
-        // Prologue is 9 bytes, PIC fixup is 11 bytes => offset 20 = 0x14
-        if (memcmp(p + 0x14, kParseArgLoads, sizeof(kParseArgLoads)) == 0) {
-            parseFound = (void*)p;
-            break;
-        }
-    }
-    if (parseFound) {
-        g_parseFromArray = (ParseFromArray_t)parseFound;
-        LOG("[Hook] Found ParseFromArray at %p", parseFound);
-    } else {
-        LOG("[Hook] ERROR: ParseFromArray not found by signature");
-    }
-
-    return g_serializeToArray != nullptr && g_parseFromArray != nullptr;
 }
 
 static std::vector<uint8_t> SerializeMessage(void* msg) {
     if (!msg || !g_serializeToArray) return {};
 
-    // vtable[9] = ByteSizeLong (offset +36 on 32-bit)
-    uint32_t* vtable = *(uint32_t**)msg;
-    if (!vtable || !vtable[9]) return {};
-    using ByteSizeFn = int(__attribute__((cdecl)) *)(void*);
-    ProtoCrashGuard guard;
-    int sig = sigsetjmp(g_protoJmpBuf, 1);
-    if (sig != 0) {
-        LOG("[Hook] SerializeToArray helper crashed with signal %d", sig);
-        return {};
-    }
-
-    int size = ((ByteSizeFn)vtable[9])(msg);
-    if (size <= 0 || size > 64 * 1024 * 1024) return {};
+    // Slot 9 returns size_t; slot 10 is the cached int size. Verified in
+    // Steam's own serialization caller at RVA 0x269c9a0.
+    void** vtable = nullptr;
+    void* byteSize = nullptr;
+    if (!Linux64::Read(msg, &vtable, sizeof(vtable)) || !vtable ||
+        !Linux64::Read(vtable + 9, &byteSize, sizeof(byteSize)) || !byteSize) return {};
+    const auto address = reinterpret_cast<uintptr_t>(byteSize);
+    if (address < Linux64::Base() || !Linux64::Resolve(address - Linux64::Base())) return {};
+    using ByteSizeFn = size_t(*)(void*);
+    size_t size = reinterpret_cast<ByteSizeFn>(byteSize)(msg);
+    if (size == 0 || size > 64 * 1024 * 1024) return {};
 
     std::vector<uint8_t> buf(size);
-    g_serializeToArray(msg, buf.data());
+    if (g_serializeToArray(msg, buf.data()) != buf.data() + buf.size()) return {};
     return buf;
 }
 
 static bool ParseIntoMessage(void* msg, const uint8_t* data, size_t len) {
     if (!msg || !g_parseFromArray || !data || len == 0) return false;
     if (len > (size_t)INT_MAX) return false;
-    ProtoCrashGuard guard;
-    int sig = sigsetjmp(g_protoJmpBuf, 1);
-    if (sig != 0) {
-        LOG("[Hook] ParseFromArray helper crashed with signal %d while parsing %zu bytes", sig, len);
-        return false;
-    }
+    void** vtable = nullptr;
+    void* clear = nullptr;
+    if (!Linux64::Read(msg, &vtable, sizeof(vtable)) || !vtable ||
+        !Linux64::Read(vtable + 5, &clear, sizeof(clear)) || !clear) return false;
+    const auto address = reinterpret_cast<uintptr_t>(clear);
+    if (address < Linux64::Base() || !Linux64::Resolve(address - Linux64::Base())) return false;
     return g_parseFromArray(msg, data, (int)len) != 0;
 }
 
@@ -251,26 +164,32 @@ static const uint8_t* SerializeBodyTL(void* bodyObj, size_t* outLen) {
     return tlBuf.empty() ? nullptr : tlBuf.data();
 }
 
-void CloudHooks::InstallGamesPlayedObserver(uintptr_t steamclientBase, size_t steamclientSize) {
+bool CloudHooks::InstallGamesPlayedObserver(uintptr_t steamclientBase, size_t steamclientSize) {
     if (!g_serializeToArray) {
         LOG("[GamesPlayed] serializer not resolved -- playtime tracking disabled");
-        return;
+        return false;
     }
 
     // Always install -- runs before config sets the toggles; per-message paths
     // already check the live toggle (matches Windows).
     GamesPlayedHook::SetSerializer(&SerializeBodyTL);
-    GamesPlayedHook::Install(steamclientBase, steamclientSize);
-
-    if (LivePlaytime::Resolve(steamclientBase, steamclientSize, g_parseFromArray))
-        LivePlaytime::InstallUserCapture();
-
-
+    GamesPlayedHook::SetAccountContext(&PrepareSendAccount);
+    if (!LivePlaytime::Resolve(steamclientBase, steamclientSize, g_parseFromArray) ||
+        !LivePlaytime::InstallUserCapture()) return false;
+    if (!GamesPlayedHook::Install(steamclientBase, steamclientSize)) {
+        LivePlaytime::RemoveUserCapture();
+        return false;
+    }
+    return true;
 }
 
 static std::optional<CloudIntercept::RpcResult> DispatchCloudRpc(
-    const char* method, uint32_t appId, const std::vector<PB::Field>& reqBody) {
+    const char* method, uint32_t appId, const std::vector<PB::Field>& reqBody, uint32_t accountId) {
     using namespace CloudIntercept;
+    if (!accountId) return std::nullopt;
+    // Linux installs no CoopYield scheduler hook. This scope contains only our
+    // handlers, never an original Steam call that can suspend a Steam fiber.
+    AccountScope accountScope(accountId);
     if (strcmp(method, RPC_GET_CHANGELIST) == 0)    return HandleGetChangelist(appId, reqBody);
     if (strcmp(method, RPC_LAUNCH_INTENT) == 0)     return HandleLaunchIntent(appId, reqBody);
     if (strcmp(method, RPC_SUSPEND_SESSION) == 0)   return HandleSuspendSession(appId, reqBody);
@@ -393,8 +312,7 @@ static void EnsureInitialized() {
         // stats JSON), not one blob per app (a Drive round-trip per app at startup).
         StatsStore::SetCloudProvider(
             // pullAll: one download of the account blob, split into per-app entries.
-            [](std::unordered_map<uint32_t, std::string>& out) -> bool {
-                uint32_t accountId = CloudIntercept::GetAccountId();
+            [](uint32_t accountId, std::unordered_map<uint32_t, std::string>& out) -> bool {
                 if (accountId == 0) return false;
                 std::vector<uint8_t> data;
                 auto fetch = CloudStorage::FetchCloudMetadataStatus(
@@ -415,14 +333,12 @@ static void EnsureInitialized() {
             },
             // pushAll: RMW-merge our snapshot onto the live blob (don't clobber
             // another device) and upload once; skip if nothing changed.
-            [](const std::unordered_map<uint32_t, std::string>& all) {
+            [](uint32_t accountId, const std::unordered_map<uint32_t, std::string>& all, const std::unordered_set<uint32_t>& resetApps) {
                 // Detached worker: register with the in-flight drain so
                 // CloudStorage::Shutdown waits for the provider read below before
                 // tearing g_provider down (UAF guard).
                 CloudStorage::InflightSyncScope guard;
                 if (!guard.entered) return;
-
-                uint32_t accountId = CloudIntercept::GetAccountId();
                 if (accountId == 0) return;
 
                 Json::Value root = Json::Object();
@@ -434,8 +350,6 @@ static void EnsureInitialized() {
                         std::string(reinterpret_cast<const char*>(cur.data()), cur.size()));
                     if (parsed.type == Json::Type::Object) root = std::move(parsed);
                 }
-
-                auto resetApps = StatsStore::ConsumeResetApps();
 
                 bool changed = false;
                 for (const auto& [appId, json] : all) {
@@ -462,10 +376,9 @@ static void EnsureInitialized() {
                     accountId, CloudIntercept::kAccountScopeAppId, "stats.json", merged);
             },
             // pullLegacy: read one app's old per-app blob for migration into the account blob.
-            [](uint32_t appId) -> std::string {
+            [](uint32_t accountId, uint32_t appId) -> std::string {
                 CloudStorage::InflightSyncScope guard;
                 if (!guard.entered) return std::string();
-                uint32_t accountId = CloudIntercept::GetAccountId();
                 if (accountId == 0) return std::string();
                 std::vector<uint8_t> data;
                 if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
@@ -474,10 +387,9 @@ static void EnsureInitialized() {
                 return std::string();
             },
             // pullLegacyPlaytime: read one app's first-format Playtime/<appId>.bin from cloud.
-            [](uint32_t appId) -> std::string {
+            [](uint32_t accountId, uint32_t appId) -> std::string {
                 CloudStorage::InflightSyncScope guard;
                 if (!guard.entered) return std::string();
-                uint32_t accountId = CloudIntercept::GetAccountId();
                 if (accountId == 0) return std::string();
                 std::vector<uint8_t> data;
                 if (CloudStorage::DownloadLegacyPlaytimeBlob(accountId, appId, data))
@@ -491,9 +403,10 @@ static void EnsureInitialized() {
         StatsStore::SetNamespacePredicate(
             [](uint32_t appId) { return CloudIntercept::IsNamespaceApp(appId); });
         StatsStore::SetAccountIdProvider(
-            []() -> uint32_t { return CloudIntercept::GetAccountId(); });
+            []() -> uint32_t { return CloudIntercept::GetCurrentAccountId(); });
         StatsStore::Init(cloudRedirectRoot, CloudIntercept::GetSteamPath());
         StatsHandlers::Init();
+        StatsHandlers::ResetForAccountSwitch(CloudIntercept::GetCurrentAccountId());
         // Seed managed apps on a background thread: SeedApps does a cloud read per
         // app, which on the init thread would block Steam's userdata load. The store
         // is g_mutex-serialized so a launch racing the seed is safe.
@@ -513,16 +426,22 @@ static void EnsureInitialized() {
         // Re-pull cloud every 60s for cross-device playtime. Tracked thread (joined at shutdown).
         g_cloudPollerThread = std::thread([] {
             for (;;) {
-                for (int i = 0; i < 60 && !g_shuttingDown.load(std::memory_order_acquire); ++i)
+                for (int i = 0; i < 60 && !g_shuttingDown.load(std::memory_order_acquire) &&
+                     !g_seedRequested.load(std::memory_order_acquire); ++i)
                     sleep(1);
                 if (g_shuttingDown.load(std::memory_order_acquire)) break;
+                if (g_seedRequested.exchange(false, std::memory_order_acq_rel)) {
+                    StatsStore::SeedApps(CloudIntercept::GetNamespaceApps());
+                    continue;
+                }
                 // Pure playtime feature: skip the cloud pull + live push when off.
                 if (!MetadataSync::syncPlaytime.load(std::memory_order_relaxed)) continue;
+                const auto account = CloudIntercept::GetCurrentAccountId();
                 auto changed = StatsStore::RefreshFromCloud(CloudIntercept::GetNamespaceApps());
-                if (!changed.empty() && LivePlaytime::Ready()) {
-                    PB::Writer body = StatsHandlers::BuildLastPlayedNotificationBody(changed);
+                if (!changed.empty()) {
+                    PB::Writer body = StatsHandlers::BuildLastPlayedNotificationBody(changed, account);
                     if (body.Size() > 0)
-                        LivePlaytime::Queue(body.Data());
+                        LivePlaytime::Queue(body.Data(), account);
                 }
             }
             // LAST action: signal shutdown that a join is now instantaneous.
@@ -554,6 +473,41 @@ static void EnsureInitialized() {
     });
 }
 
+static uint32_t PrepareNativeUser(void* user) {
+    if (!g_enabled.load(std::memory_order_acquire) || g_shuttingDown.load(std::memory_order_acquire)) return 0;
+    const auto account = CloudIntercept::GetNativeAccountId(user);
+    if (!account) return 0;
+    std::lock_guard<std::mutex> lock(AccountMutex());
+    if (g_shuttingDown.load(std::memory_order_acquire)) return 0;
+    if (!g_initialized.load(std::memory_order_acquire)) {
+        // Native identity wins over loginusers.vdf before workers start.
+        CloudIntercept::SetAccountId(account);
+        EnsureInitialized();
+    } else if (CloudIntercept::GetCurrentAccountId() != account) {
+        LivePlaytime::InvalidateUser(account);
+        if (g_statsSyncEnabled.load(std::memory_order_acquire))
+            StatsHandlers::ResetForAccountSwitch(account);
+        CloudIntercept::SetAccountId(account);
+        HttpServer::SetAccountId(account);
+        g_seedRequested.store(true, std::memory_order_release);
+    }
+    return g_initialized.load(std::memory_order_acquire) ? account : 0;
+}
+
+static uint32_t PrepareSendAccount(void* cmInterface) {
+    const auto address = reinterpret_cast<uintptr_t>(cmInterface);
+    // Verified CCMInterface subobject in CUser; GetNativeAccountId checks RTTI
+    // and the native getter before accepting the containing object.
+    return address >= 0x50 ? PrepareNativeUser(reinterpret_cast<void*>(address - 0x50)) : 0;
+}
+
+static uint32_t PrepareTransportAccount(void* transport) {
+    void* user = nullptr;
+    if (!transport || !Linux64::Read(static_cast<uint8_t*>(transport) + 8, &user, sizeof(user)) ||
+        !user || reinterpret_cast<uintptr_t>(user) + 0xd28 != reinterpret_cast<uintptr_t>(transport)) return 0;
+    return PrepareNativeUser(user);
+}
+
 void CloudHooks::SetOriginals(void* origSlot5, void* origSlot7, void* origSlot8) {
     g_origBYieldingSend.store(reinterpret_cast<BYieldingSend_t>(origSlot5), std::memory_order_release);
     g_origNotificationDirect.store(reinterpret_cast<NotificationDirect_t>(origSlot7), std::memory_order_release);
@@ -566,13 +520,13 @@ static bool IsCloudRpc(const char* methodName) {
 
 // Hook: BYieldingSendMessageAndGetReply (slot 5)
 //
-// 32-bit cdecl: int(void* this, const char* method, void* req, void* resp, int* flags)
+// SysV AMD64: int(void* this, const char* method, void* req, void* resp, int* flags)
 // This is the primary synchronous RPC path.
 
 extern "C" int hook_BYieldingSend(void* pThis, const char* methodName, void* request, void* response, int* flags)
 {
     HookGuard guard;
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
+    if (!g_enabled.load(std::memory_order_acquire) || g_shuttingDown.load(std::memory_order_acquire)) {
         auto fn = g_origBYieldingSend.load(std::memory_order_acquire);
         return fn ? fn(pThis, methodName, request, response, flags) : 0;
     }
@@ -586,6 +540,9 @@ extern "C" int hook_BYieldingSend(void* pThis, const char* methodName, void* req
     }
     if (!origFn) return 0;
 
+    const auto nativeAccount = PrepareTransportAccount(pThis);
+    if (!nativeAccount) return origFn(pThis, methodName, request, response, flags);
+
     // Drain queued stats work on the network thread (no-op when stats disabled).
     if (g_statsSyncEnabled.load(std::memory_order_relaxed)) {
         LivePlaytime::DrainOnNetThread();
@@ -596,24 +553,20 @@ extern "C" int hook_BYieldingSend(void* pThis, const char* methodName, void* req
     if (g_statsSyncEnabled.load(std::memory_order_relaxed) &&
         methodName && g_serializeToArray && g_parseFromArray) {
         if (strcmp(methodName, StatsHandlers::RPC_GET_USER_STATS) == 0) {
-            EnsureInitialized();
-            if (StatsHooks::TryHandleGetUserStats(methodName, request, response, flags))
+            if (StatsHooks::TryHandleGetUserStats(methodName, request, response, flags, nativeAccount))
                 return 1;
             return origFn(pThis, methodName, request, response, flags);
         }
         if (strcmp(methodName, StatsHandlers::RPC_GET_LAST_PLAYED) == 0) {
-            EnsureInitialized();
             int result = origFn(pThis, methodName, request, response, flags);
             if (result)
-                StatsHooks::MergeLastPlayedTimes(methodName, request, response);
+                StatsHooks::MergeLastPlayedTimes(methodName, request, response, nativeAccount);
             return result;
         }
     }
 
     if (!IsCloudRpc(methodName) || !g_serializeToArray || !g_parseFromArray)
         return origFn(pThis, methodName, request, response, flags);
-
-    EnsureInitialized();
 
     // Extract raw protobuf bytes
     auto reqBytes = SerializeMessage(request);
@@ -639,7 +592,7 @@ extern "C" int hook_BYieldingSend(void* pThis, const char* methodName, void* req
         int origResult = origFn(pThis, methodName, request, response, flags);
         LOG("[Hook] FileDownload app=%u: original returned %d, patching", appId, origResult);
 
-        auto dispatched = DispatchCloudRpc(methodName, appId, reqFields);
+        auto dispatched = DispatchCloudRpc(methodName, appId, reqFields, nativeAccount);
         if (!dispatched.has_value()) {
             return origResult;
         }
@@ -660,7 +613,7 @@ extern "C" int hook_BYieldingSend(void* pThis, const char* methodName, void* req
         return 1;
     }
 
-    uint32_t accountId = CloudIntercept::GetAccountId();
+    uint32_t accountId = nativeAccount;
     if (accountId == 0) {
         return origFn(pThis, methodName, request, response, flags);
     }
@@ -670,7 +623,7 @@ extern "C" int hook_BYieldingSend(void* pThis, const char* methodName, void* req
     LocalMetadataStore::InitApp(accountId, appId);
 
     CR_SetCrashContext("BYieldingSend:dispatch", methodName, appId);
-    auto dispatched = DispatchCloudRpc(methodName, appId, reqFields);
+    auto dispatched = DispatchCloudRpc(methodName, appId, reqFields, nativeAccount);
     if (!dispatched.has_value()) {
         return origFn(pThis, methodName, request, response, flags);
     }
@@ -743,7 +696,7 @@ static uint32_t CheckNotificationNamespaceApp(const char* methodName, void* body
 extern "C" int hook_NotificationDirect(void* pThis, const char* methodName, void* body, int* flags)
 {
     HookGuard guard;
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
+    if (!g_enabled.load(std::memory_order_acquire) || g_shuttingDown.load(std::memory_order_acquire)) {
         auto fn = g_origNotificationDirect.load(std::memory_order_acquire);
         return fn ? fn(pThis, methodName, body, flags) : 0;
     }
@@ -759,6 +712,9 @@ extern "C" int hook_NotificationDirect(void* pThis, const char* methodName, void
     if (!IsCloudRpc(methodName)) {
         return origFn(pThis, methodName, body, flags);
     }
+
+    const auto nativeAccount = PrepareTransportAccount(pThis);
+    if (!nativeAccount) return origFn(pThis, methodName, body, flags);
 
     uint32_t appId = CheckNotificationNamespaceApp(methodName, body);
     CR_SetCrashContext("NotificationDirect:checked", methodName, appId);
@@ -779,7 +735,7 @@ extern "C" int hook_NotificationDirect(void* pThis, const char* methodName, void
         if (auto* f = PB::FindField(fields, 2)) clientId = f->varintVal;
         if (auto* f = PB::FindField(fields, 3)) uploadsCompleted = f->varintVal != 0;
         if (auto* f = PB::FindField(fields, 4)) uploadsRequired = f->varintVal != 0;
-        uint32_t accountId = CloudIntercept::GetAccountId();
+        uint32_t accountId = nativeAccount;
         if (accountId != 0) {
             PendingOpsJournal::RecordExitSyncState(accountId, appId,
                 uploadsCompleted, uploadsRequired, clientId);
@@ -802,6 +758,7 @@ extern "C" int hook_NotificationDirect(void* pThis, const char* methodName, void
         auto fields = PB::Parse(bodyBytes.data(), bodyBytes.size());
         bool choseLocal = false;
         if (auto* f = PB::FindField(fields, 2)) choseLocal = f->varintVal != 0;
+        CloudIntercept::AccountScope accountScope(nativeAccount);
         CloudIntercept::RecordConflictResolution(appId, choseLocal);
     }
 
@@ -812,13 +769,13 @@ extern "C" int hook_NotificationDirect(void* pThis, const char* methodName, void
 
 // Hook: SyncSend2 (slot 8)
 //
-// 32-bit cdecl: int(void* this, const char* method, void* buf, uint32_t bufLen, void* resp, int* flags)
+// SysV AMD64: int(void* this, const char* method, void* buf, uint32_t bufLen, void* resp, int* flags)
 // Buffer-based variant -- raw protobuf bytes are directly available.
 
 extern "C" int hook_SyncSend2(void* pThis, const char* methodName, void* buf, unsigned int bufLen, void* response, int* flags)
 {
     HookGuard guard;
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
+    if (!g_enabled.load(std::memory_order_acquire) || g_shuttingDown.load(std::memory_order_acquire)) {
         auto fn = g_origSyncSend2.load(std::memory_order_acquire);
         return fn ? fn(pThis, methodName, buf, bufLen, response, flags) : 0;
     }
@@ -836,7 +793,8 @@ extern "C" int hook_SyncSend2(void* pThis, const char* methodName, void* buf, un
     if (!buf || bufLen == 0)
         return origFn(pThis, methodName, buf, bufLen, response, flags);
 
-    EnsureInitialized();
+    const auto nativeAccount = PrepareTransportAccount(pThis);
+    if (!nativeAccount) return origFn(pThis, methodName, buf, bufLen, response, flags);
 
     auto reqFields = PB::Parse(static_cast<const uint8_t*>(buf), bufLen);
     uint32_t appId = CloudRpcUtils::ExtractAppId(methodName, reqFields);
@@ -851,7 +809,7 @@ extern "C" int hook_SyncSend2(void* pThis, const char* methodName, void* buf, un
     }
     CR_SetCrashContext("SyncSend2:namespace", methodName, appId);
 
-    uint32_t accountId = CloudIntercept::GetAccountId();
+    uint32_t accountId = nativeAccount;
     if (accountId == 0) {
         return origFn(pThis, methodName, buf, bufLen, response, flags);
     }
@@ -861,7 +819,7 @@ extern "C" int hook_SyncSend2(void* pThis, const char* methodName, void* buf, un
     LocalMetadataStore::InitApp(accountId, appId);
 
     CR_SetCrashContext("SyncSend2:dispatch", methodName, appId);
-    auto dispatched = DispatchCloudRpc(methodName, appId, reqFields);
+    auto dispatched = DispatchCloudRpc(methodName, appId, reqFields, nativeAccount);
     if (!dispatched.has_value()) {
         return origFn(pThis, methodName, buf, bufLen, response, flags);
     }
@@ -888,7 +846,7 @@ extern "C" int hook_SyncSend2(void* pThis, const char* methodName, void* buf, un
 }
 
 // Hook: IsCloudEnabledForApp (CUserRemoteStorage vtable slot 24)
-// 32-bit cdecl: bool(void* this, unsigned int appId)
+// SysV AMD64: bool(void* this, unsigned int appId)
 // Returns true for namespace apps so cloud toggle stays enabled.
 
 using IsCloudEnabledForApp_t = bool(*)(void* pThis, unsigned int appId);
@@ -901,7 +859,7 @@ void CloudHooks::SetOriginalIsCloudEnabled(void* orig) {
 extern "C" bool hook_IsCloudEnabledForApp(void* pThis, unsigned int appId)
 {
     HookGuard guard;
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
+    if (!g_enabled.load(std::memory_order_acquire) || g_shuttingDown.load(std::memory_order_acquire)) {
         auto fn = g_origIsCloudEnabledForApp.load(std::memory_order_acquire);
         return fn ? fn(pThis, appId) : true;
     }
@@ -919,44 +877,23 @@ extern "C" bool hook_IsCloudEnabledForApp(void* pThis, unsigned int appId)
 }
 
 void CloudHooks::BeginShutdown() {
+    g_enabled.store(false, std::memory_order_release);
     g_shuttingDown.store(true, std::memory_order_release);
     GamesPlayedHook::Remove();
     if (g_statsSyncEnabled.load(std::memory_order_relaxed)) {
         LivePlaytime::DrainOnNetThread();
     }
     LivePlaytime::RemoveUserCapture();
-    for (int i = 0; i < 300 && g_hookRefCount.load(std::memory_order_acquire) > 0; ++i)
-        usleep(10000); // 10ms, up to 3s total
+    while (g_hookRefCount.load(std::memory_order_acquire) > 0)
+        usleep(10000);
 
-    // Join the poller before statics are destroyed. Wait bounded on its exit
-    // signal: join() if it reached its end (instant), else detach if wedged in
-    // curl rather than hang Steam's shutdown. See g_cloudPollerThread.
-    if (g_cloudPollerThread.joinable()) {
-        {
-            std::unique_lock<std::mutex> lk(g_pollerExitMtx);
-            g_pollerExitCv.wait_for(lk, std::chrono::seconds(5),
-                [] { return g_pollerExited.load(std::memory_order_acquire); });
-        }
-        if (g_pollerExited.load(std::memory_order_acquire)) {
-            g_cloudPollerThread.join();
-        } else {
-            LOG("[CloudHooks] poller wedged in network call -- detaching");
-            g_cloudPollerThread.detach();
-        }
-    }
+    // Network operations have transport timeouts. Never detach a worker that
+    // can still access library state while that state is being destroyed.
+    if (g_cloudPollerThread.joinable()) g_cloudPollerThread.join();
+    if (g_seedThread.joinable()) g_seedThread.join();
+    if (g_initialized.load() && g_statsSyncEnabled.load()) StatsHandlers::Shutdown();
+}
 
-    // Same bounded-join discipline for the background seed thread.
-    if (g_seedThread.joinable()) {
-        {
-            std::unique_lock<std::mutex> lk(g_seedExitMtx);
-            g_seedExitCv.wait_for(lk, std::chrono::seconds(5),
-                [] { return g_seedExited.load(std::memory_order_acquire); });
-        }
-        if (g_seedExited.load(std::memory_order_acquire)) {
-            g_seedThread.join();
-        } else {
-            LOG("[CloudHooks] seed wedged in network call -- detaching");
-            g_seedThread.detach();
-        }
-    }
+void CloudHooks::SetEnabled(bool enabled) {
+    g_enabled.store(enabled, std::memory_order_release);
 }

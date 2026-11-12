@@ -13,9 +13,11 @@
 #include <pwd.h>
 #include <unistd.h>
 #include <sys/inotify.h>
+#include <poll.h>
 #include <limits.h>
 #include "yaml_parser.h"
 #include "xdg.h"
+#include "linux64_profile.h"
 
 static std::string g_steamPath;
 static std::string g_homePath;
@@ -24,7 +26,15 @@ static std::mutex g_mutex;
 static std::unordered_set<uint32_t> g_namespaceApps;
 static std::mutex g_nsMutex;
 static std::atomic<bool> g_initDone{false};
-static std::atomic<int> g_watcherFd{-1};
+struct WatcherState {
+    std::atomic<bool> stopping{false};
+    std::mutex mutex;
+    std::thread thread;
+};
+static WatcherState& Watcher() {
+    static auto* state = new WatcherState;
+    return *state;
+}
 
 // ── Helpers ─────────────────────────────────────────────────────────────
 
@@ -111,7 +121,7 @@ static void WatchSLSsteamConfig(std::string configPath) {
         targetName = configPath.substr(slash + 1);
     }
 
-    int notifyFd = inotify_init();
+    int notifyFd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (notifyFd == -1) {
         LOG("[Linux] inotify_init failed: %s", strerror(errno));
         return;
@@ -123,15 +133,23 @@ static void WatchSLSsteamConfig(std::string configPath) {
         close(notifyFd);
         return;
     }
-    g_watcherFd.store(notifyFd, std::memory_order_release);
     LOG("[Linux] Watching SLSsteam config dir for changes: %s (target: %s)",
         watchDir.c_str(), targetName.c_str());
 
     alignas(inotify_event) char buf[sizeof(inotify_event) + NAME_MAX + 1];
-    for (;;) {
+    while (!Watcher().stopping.load(std::memory_order_acquire)) {
+        pollfd descriptor{notifyFd, POLLIN, 0};
+        const int ready = poll(&descriptor, 1, 200);
+        if (Watcher().stopping.load(std::memory_order_acquire)) break;
+        if (!ready) continue;
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (!(descriptor.revents & POLLIN)) break;
         ssize_t n = read(notifyFd, buf, sizeof(buf));
         if (n <= 0) {
-            if (n == -1 && errno == EINTR) continue;
+            if (n == -1 && (errno == EINTR || errno == EAGAIN)) continue;
             break;
         }
         bool hit = false;
@@ -149,7 +167,6 @@ static void WatchSLSsteamConfig(std::string configPath) {
 
     inotify_rm_watch(notifyFd, wd);
     close(notifyFd);
-    g_watcherFd.store(-1, std::memory_order_release);
 }
 
 // Parse loginusers.vdf for account ID (MostRecent > AutoLogin > Timestamp)
@@ -275,14 +292,15 @@ void InitLinux() {
 
     // Bootstrap account ID from loginusers.vdf
     uint32_t accountId = LoadAccountIdFromLoginUsers();
-    if (accountId != 0) {
-        g_accountId.store(accountId, std::memory_order_release);
-    }
+    uint32_t unresolved = 0;
+    if (accountId != 0) g_accountId.compare_exchange_strong(unresolved, accountId);
 
     // Load namespace apps from SLSsteam config and watch for changes.
     std::string watchedPath = LoadNamespaceAppsFromSLSsteam();
     if (!watchedPath.empty()) {
-        std::thread(WatchSLSsteamConfig, watchedPath).detach();
+        std::lock_guard<std::mutex> lock(Watcher().mutex);
+        if (!Watcher().stopping.load(std::memory_order_acquire))
+            Watcher().thread = std::thread(WatchSLSsteamConfig, watchedPath);
     }
 }
 
@@ -315,8 +333,32 @@ std::string GetSteamPath() {
     return g_steamPath;
 }
 
+static thread_local uint32_t g_requestAccount = 0;
+AccountScope::AccountScope(uint32_t accountId) : previous_(g_requestAccount) {
+    g_requestAccount = accountId;
+}
+AccountScope::~AccountScope() { g_requestAccount = previous_; }
+
 uint32_t GetAccountId() {
-    return g_accountId.load(std::memory_order_acquire);
+    return g_requestAccount ? g_requestAccount : GetCurrentAccountId();
+}
+uint32_t GetCurrentAccountId() { return g_accountId.load(std::memory_order_acquire); }
+
+uint32_t GetNativeAccountId(void* user) {
+    // CUser vtable slot 5 (0x18c3810) is mov rax,[rdi+0x242]; ret.
+    // The same packed SteamID is put into CCM message headers from CUser+0x50.
+    constexpr unsigned char getter[] = {0x48,0x8b,0x87,0x42,0x02,0x00,0x00,0xc3};
+    void* vtable = nullptr;
+    uint64_t steamId = 0;
+    if (!user || !Linux64::Match(0x18c3810, getter, sizeof(getter)) ||
+        !Linux64::Read(user, &vtable, sizeof(vtable)) ||
+        vtable != Linux64::Resolve(0x31b1e08, sizeof(void*), false) ||
+        !Linux64::Read(static_cast<uint8_t*>(user) + 0x242, &steamId, sizeof(steamId))) return 0;
+    const auto universe = steamId >> 56;
+    const auto accountType = (steamId >> 52) & 0xf;
+    const auto instance = (steamId >> 32) & 0xfffff;
+    return universe >= 1 && universe <= 4 && accountType == 1 && instance == 1
+        ? static_cast<uint32_t>(steamId) : 0;
 }
 
 void SetAccountId(uint32_t id) {
@@ -332,8 +374,11 @@ void SetSteamPath(const std::string& path) {
 }
 
 void Shutdown() {
-    int fd = g_watcherFd.exchange(-1, std::memory_order_acq_rel);
-    if (fd != -1) close(fd);
+    std::lock_guard<std::mutex> lock(Watcher().mutex);
+    Watcher().stopping.store(true, std::memory_order_release);
+    // The watcher alone owns/closes its fd. A bounded poll avoids a blocked
+    // read and descriptor reuse races during shutdown.
+    if (Watcher().thread.joinable()) Watcher().thread.join();
     LOG("[Linux] CloudIntercept shutdown");
 }
 

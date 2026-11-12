@@ -27,15 +27,17 @@ inline constexpr uint32_t EMSG_CLIENT_GAMES_PLAYED        = 5410;
 
 // Call after StatsStore::Init.
 void Init();
+// Serialize account changes with observers and clear the outgoing active-app set.
+bool ResetForAccountSwitch(uint32_t accountId);
 
 // Service RPC handler for Player.GetUserStats#1
-CloudIntercept::RpcResult HandleGetUserStats(uint32_t appId, const std::vector<PB::Field>& reqBody);
+CloudIntercept::RpcResult HandleGetUserStats(uint32_t appId, const std::vector<PB::Field>& reqBody, uint32_t expectedAccount = 0);
 
 // Service RPC handler for Player.ClientGetLastPlayedTimes#1
-CloudIntercept::RpcResult HandleGetLastPlayedTimes(const std::vector<PB::Field>& reqBody);
+CloudIntercept::RpcResult HandleGetLastPlayedTimes(const std::vector<PB::Field>& reqBody, uint32_t expectedAccount = 0);
 
 // Build a LastPlayedTimes notification body for live injection.
-PB::Writer BuildLastPlayedNotificationBody(const std::vector<uint32_t>& appIds);
+PB::Writer BuildLastPlayedNotificationBody(const std::vector<uint32_t>& appIds, uint32_t expectedAccount = 0);
 
 // Legacy EMsg handlers - return response body bytes
 // Returns nullopt if this EMsg should pass through to real server
@@ -50,11 +52,11 @@ std::optional<std::vector<uint8_t>> HandleLegacyStoreUserStats2(
 // fresh minutes into the running client -- the cloud poller only ever queues apps
 // the CLOUD advanced, so a local session would otherwise sit unseen until Steam's
 // next natural GetLastPlayedTimes (in practice: a restart).
-std::vector<uint32_t> ObserveGamesPlayed(const uint8_t* body, size_t bodyLen);
+std::vector<uint32_t> ObserveGamesPlayed(const uint8_t* body, size_t bodyLen, uint32_t expectedAccount = 0);
 
 // Observe CMsgClientStoreUserStats2 (EMsg 5466) to capture achievement unlocks
 // the moment the game stores them. body = serialized message; game_id is field 1.
-void ObserveStoreUserStats(const uint8_t* body, size_t bodyLen);
+void ObserveStoreUserStats(const uint8_t* body, size_t bodyLen, uint32_t expectedAccount = 0);
 
 void Shutdown();
 

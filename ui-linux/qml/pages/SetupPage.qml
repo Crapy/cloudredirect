@@ -171,12 +171,7 @@ Page {
                         font.bold: true
                     }
                     Label {
-                        text: {
-                            if (!deployer) return "Unknown"
-                            if (!deployer.alreadyDeployed) return "Not deployed"
-                            if (deployer.updateAvailable) return "Update available"
-                            return "Deployed, up to date"
-                        }
+                        text: deployer ? deployer.runtimeLabel : "Unknown"
                         opacity: 0.7
                     }
                     Label {
@@ -206,8 +201,8 @@ Page {
 
                 Button {
                     text: "Deploy"
-                    enabled: deployer && deployer.slssteamInstalled && !deployer.alreadyDeployed
-                    highlighted: deployer && deployer.slssteamInstalled && !deployer.alreadyDeployed
+                    enabled: deployer && (!deployer.alreadyDeployed || deployer.runtimeState === "incompatible")
+                    highlighted: enabled
                     onClicked: { if (deployer) deployer.deploy() }
                 }
 

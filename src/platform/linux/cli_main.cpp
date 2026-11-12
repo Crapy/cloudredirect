@@ -1,5 +1,5 @@
 // Linux CLI wrapper: dlopens cloud_redirect.so and calls CloudRedirect_CliMain.
-// Mirrors src/platform/win/cli_main.cpp. Must be 32-bit to load the 32-bit .so.
+// The wrapper and its companion library must both be Linux x86-64.
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "diagnose.h"
 
 typedef int (*CliMainFn)(int argc, char** argv);
 
@@ -30,6 +31,13 @@ static void resolveSoPath(char* out, size_t outSize) {
 }
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--diagnose")) {
+            bool json = false;
+            for (int j = 1; j < argc; ++j) if (!strcmp(argv[j], "--json")) json = true;
+            return Diagnose(json);
+        }
+    }
     char soPath[PATH_MAX];
     resolveSoPath(soPath, sizeof(soPath));
 

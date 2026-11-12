@@ -3,6 +3,8 @@
 #include <QString>
 #include <QStringList>
 
+class QProcess;
+
 class Deployer : public QObject
 {
     Q_OBJECT
@@ -15,6 +17,8 @@ class Deployer : public QObject
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusMessageChanged)
     Q_PROPERTY(QString bundledVersion READ bundledVersion NOTIFY checkCompleted)
     Q_PROPERTY(QString deployedVersion READ deployedVersion NOTIFY checkCompleted)
+    Q_PROPERTY(QString runtimeState READ runtimeState NOTIFY runtimeStatusChanged)
+    Q_PROPERTY(QString runtimeLabel READ runtimeLabel NOTIFY runtimeStatusChanged)
 
 public:
     explicit Deployer(QObject *parent = nullptr);
@@ -27,6 +31,8 @@ public:
     QString statusMessage() const;
     QString bundledVersion() const;
     QString deployedVersion() const;
+    QString runtimeState() const;
+    QString runtimeLabel() const;
 
     Q_INVOKABLE void checkPrerequisites();
     Q_INVOKABLE bool deploy();
@@ -38,8 +44,11 @@ signals:
     void checkCompleted();
     void statusMessageChanged();
     void deployCompleted(bool success);
+    void runtimeStatusChanged();
 
 private:
+    void refreshRuntimeStatus();
+    bool requireSteamStopped();
     bool m_slssteamInstalled = false;
     bool m_headcrabInstalled = false;
     bool m_alreadyDeployed = false;
@@ -52,4 +61,6 @@ private:
     QString m_cliDeployPath;
     QString m_bundledVersion;
     QString m_deployedVersion;
+    QString m_runtimeState = "not_installed";
+    QProcess *m_diagnosticProcess = nullptr;
 };

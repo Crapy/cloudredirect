@@ -35,11 +35,11 @@ void SetProtobufHelpers(SerializeFn serialize, ParseFn parse);
 //
 // `request` / `response` are the live protobuf message objects from the hook.
 // `flags` is the transport flag array (flags[2]=transport ok, flags[3]=eresult).
-bool TryHandleGetUserStats(const char* methodName, void* request, void* response, int* flags);
+bool TryHandleGetUserStats(const char* methodName, void* request, void* response, int* flags, uint32_t accountId = 0);
 
 // Merge our namespace apps' playtime into an already-populated server response.
 // Call AFTER the real server reply succeeds. No-op if syncPlaytime is off or we
 // have nothing to add.
-void MergeLastPlayedTimes(const char* methodName, void* request, void* response);
+void MergeLastPlayedTimes(const char* methodName, void* request, void* response, uint32_t accountId = 0);
 
 } // namespace StatsHooks

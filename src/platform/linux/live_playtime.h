@@ -5,9 +5,9 @@
 
 // Pushes another device's playtime into the running client's tracking map +
 // library UI. Parses a CPlayer_GetLastPlayedTimes_Response and drives the writer
-// (steamclient.so sub_182F530), which updates m_mapAppMinutesPlayed, the
+// in the verified Linux64 client, which updates m_mapAppMinutesPlayed, the
 // localconfig keys, and posts the 1020046 AppMinutesPlayedDataNotice callback --
-// the same write sub_182F8A0 performs after its GetLastPlayedTimes RPC.
+// the same write performed after its ClientGetLastPlayedTimes RPC.
 //
 // PlayerClient.NotifyLastPlayedTimes#1 is a service-method listener, not a
 // job-name route, so a synthesized packet cannot be routed to it; the direct
@@ -16,16 +16,16 @@ namespace LivePlaytime {
 
 using ParseFromArrayFn = int(*)(void* msg, const void* data, int len);
 
-// Resolve the steamclient.so functions by signature. Returns true if all the
-// required entry points were found (otherwise live updates are unavailable and
-// the poller's on-disk merge still applies on Steam's next natural refresh).
+// Validate the ELF build and resolve every required Linux64 binding. Unsupported
+// clients fail without installing hooks; callers must report initialization failure.
 bool Resolve(uintptr_t steamclientBase, size_t steamclientSize, ParseFromArrayFn parseFromArray);
 
-// Install the CUser-capture detour on the writer's entry. The first natural
-// playtime write (post-logon refresh) records the active CUser pointer, which we
-// reuse to drive our own updates. Safe no-op if Resolve failed.
+// Observe natural writes and CUser destruction. Natural writes capture both the
+// current pointer and its thread; destruction invalidates it before memory is freed.
 bool InstallUserCapture();
-void RemoveUserCapture();
+void RemoveUserCapture(bool processExiting = false);
+// Clear the current account's pointer and pending bodies on logout/account change.
+void InvalidateUser(uint32_t preserveAccount = 0);
 
 // Apply a serialized CPlayer_GetLastPlayedTimes_Response (repeated Game games)
 // to the running client. No-op until the CUser has been captured. Must run on
@@ -35,10 +35,10 @@ void Apply(const std::vector<uint8_t>& respBody);
 // Queue a serialized response body from any thread; the net-thread drain applies
 // it. The background cloud poller uses this so the writer (which touches Steam's
 // minutes-played map and posts callbacks) only runs on the network thread.
-void Queue(const std::vector<uint8_t>& respBody);
+void Queue(const std::vector<uint8_t>& respBody, uint32_t expectedAccount = 0);
 
-// Apply all queued bodies. Caller MUST be on Steam's network thread (invoked
-// from the GamesPlayed send observer and the GetLastPlayedTimes transport hook).
+// Apply queued bodies only on the captured writer thread; other callers leave
+// the queue intact. Entries are associated with their originating account.
 void DrainOnNetThread();
 
 // True once the CUser pointer has been captured and updates can be applied.

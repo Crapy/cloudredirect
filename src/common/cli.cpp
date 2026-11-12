@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -36,6 +37,27 @@
 #endif
 
 namespace CloudRedirectCli {
+
+// A CLI can dlclose the native library immediately after RunCli returns. Stop
+// workers while all static state is still alive, including exceptional exits.
+// Normal paths retain their original explicit shutdown point through Finish().
+class CloudStorageCliGuard {
+public:
+    CloudStorageCliGuard() = default;
+    CloudStorageCliGuard(const CloudStorageCliGuard&) = delete;
+    CloudStorageCliGuard& operator=(const CloudStorageCliGuard&) = delete;
+    ~CloudStorageCliGuard() noexcept {
+        try { Finish(); }
+        catch (...) { std::fputs("CloudRedirect CLI cleanup failed.\n", stderr); }
+    }
+    void Finish() {
+        if (!active_) return;
+        active_ = false;
+        CloudStorage::Shutdown();
+    }
+private:
+    bool active_ = true;
+};
 
 static std::string GetConfigDir() {
 #ifdef _WIN32
@@ -669,6 +691,7 @@ std::string CmdSyncRemoteApp(const std::string& provider, const std::string& acc
     LocalStorage::InitApp(parsedAccountId, parsedAppId);
     LocalMetadataStore::InitApp(parsedAccountId, parsedAppId);
     PendingOpsJournal::Init(storageRoot);
+    CloudStorageCliGuard cloudSession;
     CloudStorage::Init(cloudRoot, std::move(prov));
 
     bool hadNewer = CloudStorage::SyncFromCloud(parsedAccountId, parsedAppId);
@@ -678,7 +701,7 @@ std::string CmdSyncRemoteApp(const std::string& provider, const std::string& acc
     auto rootTokens = LocalMetadataStore::LoadRootTokens(parsedAccountId, parsedAppId);
     auto fileTokens = LocalMetadataStore::LoadFileTokens(parsedAccountId, parsedAppId);
 
-    CloudStorage::Shutdown();
+    cloudSession.Finish();
 
     return JsonObject({
         {"success", JsonBool(drained)},
@@ -730,11 +753,12 @@ std::string CmdSyncAllRemoteApps(const std::string& provider, const std::string&
     LocalStorage::Init(storageRoot);
     LocalMetadataStore::Init(storageRoot);
     PendingOpsJournal::Init(storageRoot);
+    CloudStorageCliGuard cloudSession;
     CloudStorage::Init(cloudRoot, std::move(prov));
 
     auto syncedApps = CloudStorage::SyncAllFromCloud(parsedAccountId);
     CloudWorkQueue::DrainQueue();
-    CloudStorage::Shutdown();
+    cloudSession.Finish();
 
     std::ostringstream apps;
     apps << "[";
@@ -810,6 +834,7 @@ std::string CmdPublishFullManifest(const std::string& provider, const std::strin
     LocalStorage::InitApp(parsedAccountId, parsedAppId);
     LocalMetadataStore::InitApp(parsedAccountId, parsedAppId);
     PendingOpsJournal::Init(storageRoot);
+    CloudStorageCliGuard cloudSession;
     CloudStorage::Init(cloudRoot, std::move(prov));
 
     CloudStorage::Manifest localManifest = CloudStorage::BuildManifestFromLocalBlobs(parsedAccountId, parsedAppId);
@@ -826,7 +851,7 @@ std::string CmdPublishFullManifest(const std::string& provider, const std::strin
     bool cnOk = manifestOk;  // CN is included in state file
     bool drained = CloudWorkQueue::DrainQueueForApp(parsedAccountId, parsedAppId);
 
-    CloudStorage::Shutdown();
+    cloudSession.Finish();
 
     return JsonObject({
         {"success", JsonBool(manifestOk && cnOk && drained)},
@@ -1271,11 +1296,12 @@ std::string CmdGcBlobs(const std::string& provider, const std::string& accountId
     LocalStorage::InitApp(parsedAccountId, parsedAppId);
     LocalMetadataStore::InitApp(parsedAccountId, parsedAppId);
     PendingOpsJournal::Init(storageRoot);
+    CloudStorageCliGuard cloudSession;
     CloudStorage::Init(cloudRoot, std::move(prov));
 
     int result = CloudStorage::GarbageCollectBlobs(parsedAccountId, parsedAppId);
 
-    CloudStorage::Shutdown();
+    cloudSession.Finish();
 
     return JsonObject({
         {"success", JsonBool(result >= 0)},
@@ -1463,7 +1489,14 @@ int CloudRedirect_CliMain(int argc, char** argv) {
     Log::Init();
 #endif
     if (CloudRedirectCli::IsCliMode(argc, argv)) {
-        return CloudRedirectCli::RunCli(argc, argv);
+        try {
+            return CloudRedirectCli::RunCli(argc, argv);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "CloudRedirect CLI command failed: %s\n", error.what());
+        } catch (...) {
+            std::fputs("CloudRedirect CLI command failed with an unexpected exception.\n", stderr);
+        }
+        return 1;
     }
     fprintf(stderr, "Usage: cloud_redirect_cli <command> [args...]\n");
     return 1;

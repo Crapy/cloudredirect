@@ -1,13 +1,13 @@
 #!/bin/bash
 # Build script for CloudRedirect Flatpak. LOCAL TEST INSTALL ONLY.
-# For distributable builds, use release.sh (signs the OSTree summary).
+# Private builds consume local Linux x86-64 binaries and never add a public update remote.
 
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
-MANIFEST="$SCRIPT_DIR/org.cloudredirect.CloudRedirect.yml"
+MANIFEST="$SCRIPT_DIR/org.cloudredirect.CloudRedirect.Private.yml"
 
 echo "=== CloudRedirect Flatpak Build ==="
 
@@ -52,14 +52,25 @@ if [ ! -f "$SCRIPT_DIR/cloud_redirect.so" ] || [ ! -f "$SCRIPT_DIR/cloud_redirec
     echo ""
     echo "Error: cloud_redirect.so and/or cloud_redirect_cli missing from $SCRIPT_DIR"
     echo ""
-    echo "Build it first. Use GCC 12 so the result stays within glibc 2.31 for SteamOS:"
+    echo "Build the Linux x86-64 artifacts with scripts/build-linux64.sh first:"
     echo "  cd $PROJECT_ROOT"
-    echo "  mkdir -p build && cd build"
-    echo "  cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-12 -DCMAKE_CXX_COMPILER=g++-12"
-    echo "  make cloud_redirect cloud_redirect_cli"
-    echo "  cp cloud_redirect.so cloud_redirect_cli $SCRIPT_DIR/"
+    echo "  bash scripts/build-linux64.sh"
+    echo "  cp build-linux64/cloud_redirect.so build-linux64/cloud_redirect_cli $SCRIPT_DIR/"
     echo ""
-    echo "Or copy a pre-built .so to: $SCRIPT_DIR/cloud_redirect.so"
+    echo "Or copy a matching local Linux x86-64 library and CLI pair into $SCRIPT_DIR."
+    exit 1
+fi
+
+for artifact in cloud_redirect.so cloud_redirect_cli; do
+    if ! LC_ALL=C readelf -h "$SCRIPT_DIR/$artifact" | grep -q 'Class:.*ELF64' ||
+       ! LC_ALL=C readelf -h "$SCRIPT_DIR/$artifact" | grep -q 'Machine:.*Advanced Micro Devices X86-64'; then
+        echo "Error: $artifact must be a Linux x86-64 ELF binary."
+        exit 1
+    fi
+done
+
+if [ ! -d "$PROJECT_ROOT/deps/install64/licenses" ]; then
+    echo "Error: native dependency license files are missing; run scripts/build-linux64.sh first."
     exit 1
 fi
 
@@ -68,16 +79,17 @@ cd "$SCRIPT_DIR"
 
 $FLATPAK_BUILDER \
     --user \
+    --arch=x86_64 \
     --install \
     --force-clean \
     build-dir \
-    org.cloudredirect.CloudRedirect.yml
+    org.cloudredirect.CloudRedirect.Private.yml
 
 echo ""
 echo "=== Build Complete ==="
 echo ""
 echo "Run with:"
-echo "  flatpak run org.cloudredirect.CloudRedirect"
+echo "  flatpak run org.cloudredirect.CloudRedirect.Private"
 echo ""
 echo "To create a distributable bundle:"
-echo "  flatpak build-bundle ~/.local/share/flatpak/repo cloudredirect.flatpak org.cloudredirect.CloudRedirect"
+echo "  flatpak build-bundle ~/.local/share/flatpak/repo cloudredirect-private.flatpak org.cloudredirect.CloudRedirect.Private"

@@ -14,6 +14,9 @@
 #include <thread>
 #include <unordered_set>
 #include <condition_variable>
+#include <memory>
+#include <cmath>
+#include <tuple>
 
 namespace fs = std::filesystem;
 
@@ -59,6 +62,19 @@ static std::unordered_map<uint32_t, bool> g_importAttempted;
 static uint32_t g_lastSeenAccountId = 0;
 // accountId for on-disk path scoping. Set on first account seen.
 static uint32_t g_diskAccountId = 0;
+// Distinguishes switching away and back to the same account while a read is in
+// flight. Every cache/disk application after network I/O checks this generation.
+static uint64_t g_accountGeneration = 0;
+
+static uint64_t AccountGeneration() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_accountGeneration;
+}
+
+static bool AccountGenerationMatches(uint64_t expected) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_diskAccountId != 0 && g_accountGeneration == expected;
+}
 
 // Active play sessions: appId -> session start (unix time). Guarded by g_mutex.
 static std::unordered_map<uint32_t, uint32_t> g_activeSessions;
@@ -97,7 +113,85 @@ static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
 static void RecomputePlaytimeTotals(PlaytimeData& pt, bool allowShrink = false);
 static bool EndSessionLocked(uint32_t appId);
 static AppStats& GetOrCreateLocked(uint32_t appId);
+static const std::string& ThisDeviceId();
+static constexpr uint64_t kMaxMigrationRevision = (uint64_t{1} << 53) - 1;
+static constexpr uint32_t kMaxPlausiblePlaytimeMinutes = 13u * 1000u * 1000u;
+
+static bool IsMigrationPlatform(const std::string& platform) {
+    return platform == "windows" || platform == "mac" || platform == "linux";
+}
+
+static uint32_t& MigrationPlatformMinutes(DevicePlaytime& value, const std::string& platform) {
+    if (platform == "windows") return value.windows;
+    if (platform == "mac") return value.mac;
+    return value.lin;
+}
+
+static void ApplyMigrationReconcile(PlaytimeData& pt) {
+    if (pt.migrationReconcile.empty()) return;
+    auto& baseline = pt.perDevice["__migrated_localconfig"];
+    for (const auto& [platform, marker] : pt.migrationReconcile)
+        if (IsMigrationPlatform(platform) && marker.revision)
+            MigrationPlatformMinutes(baseline, platform) = marker.minutes;
+    if (!baseline.windows && !baseline.mac && !baseline.lin && baseline.days.empty())
+        pt.perDevice.erase("__migrated_localconfig");
+}
+
+static bool RecordLocalMigrationReconcile(PlaytimeData& pt, uint32_t minutes) {
+    minutes = (std::min)(minutes, kMaxPlausiblePlaytimeMinutes);
+#ifdef _WIN32
+    const std::string platform = "windows";
+#elif defined(__APPLE__)
+    const std::string platform = "mac";
+#else
+    const std::string platform = "linux";
+#endif
+    auto found = pt.migrationReconcile.find(platform);
+    if (found != pt.migrationReconcile.end() && found->second.minutes == minutes) {
+        ApplyMigrationReconcile(pt);
+        return false;
+    }
+    const uint64_t revision = found == pt.migrationReconcile.end() ? 0 : found->second.revision;
+    // JSON numbers are doubles; keep revisions exact and never wrap a corrupt
+    // maximal value back to a revision that an older cloud copy could replace.
+    if (revision >= kMaxMigrationRevision) return false;
+    pt.migrationReconcile[platform] = {revision + 1, ThisDeviceId(), minutes};
+    ApplyMigrationReconcile(pt);
+    return true;
+}
 static std::mutex& g_pushInFlightMutex = *new std::mutex();
+
+struct CloudPushWorkers {
+    std::mutex mutex;
+    std::condition_variable drained;
+    size_t pending = 0;
+};
+
+static CloudPushWorkers& PushWorkers() {
+    // Shutdown explicitly drains workers. Keep the bookkeeping alive even if
+    // unrelated static destructors run in a different order.
+    static auto* workers = new CloudPushWorkers;
+    return *workers;
+}
+
+struct PendingCloudPush {
+    PendingCloudPush() {
+        auto& workers = PushWorkers();
+        std::lock_guard<std::mutex> lock(workers.mutex);
+        ++workers.pending;
+    }
+    ~PendingCloudPush() {
+        auto& workers = PushWorkers();
+        std::lock_guard<std::mutex> lock(workers.mutex);
+        if (--workers.pending == 0) workers.drained.notify_all();
+    }
+};
+
+void DrainCloudPushes() {
+    auto& workers = PushWorkers();
+    std::unique_lock<std::mutex> lock(workers.mutex);
+    workers.drained.wait(lock, [&] { return workers.pending == 0; });
+}
 
 void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
                       CloudPullLegacyFn pullLegacy,
@@ -110,18 +204,22 @@ void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
 }
 
 // Pull account blob into g_cloudBlobByApp. Caller must NOT hold g_mutex.
-static bool RefreshCloudBlobCache() {
+static bool RefreshCloudBlobCache(uint64_t generation) {
     CloudPullAllFn pull;
+    uint32_t accountId;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_diskAccountId || g_accountGeneration != generation) return false;
+        accountId = g_diskAccountId;
         pull = g_cloudPullAll;
     }
     if (!pull) return false;
 
     std::unordered_map<uint32_t, std::string> fetched;
-    if (!pull(fetched)) return false;
+    if (!pull(accountId, fetched)) return false;
 
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_accountGeneration != generation || g_diskAccountId != accountId) return false;
     if (g_isNamespaceApp) {
         size_t before = fetched.size();
         for (auto it = fetched.begin(); it != fetched.end(); ) {
@@ -340,7 +438,8 @@ ParseSchemaAchievementNames(const std::vector<BkvNode>& schemaRoot) {
     return names;
 }
 
-// Parse merge strategy from schema (type_int + resolution_method).
+// Parse merge strategy from both native schema encodings: numeric type_int or
+// textual type (current Steam schemas commonly use INT/FLOAT/ACHIEVEMENTS).
 std::unordered_map<uint32_t, StatMerge>
 ParseSchemaMergeMethods(const std::vector<BkvNode>& schemaRoot) {
     std::unordered_map<uint32_t, StatMerge> out;
@@ -361,8 +460,22 @@ ParseSchemaMergeMethods(const std::vector<BkvNode>& schemaRoot) {
         uint32_t statId = (uint32_t)strtoul(stat.name.c_str(), nullptr, 10);
 
         int typeInt = 0, resMeth = 0;
-        if (const BkvNode* ti = BkvFind(stat.children, "type_int"))
-            typeInt = (int)ti->intVal;
+        if (const BkvNode* ti = BkvFind(stat.children, "type_int")) {
+            if (ti->type == BKV_INT && ti->intVal >= 1 && ti->intVal <= 4)
+                typeInt = (int)ti->intVal;
+        }
+        // A valid numeric type takes precedence when both representations are
+        // present. Unknown/missing encodings retain the previous default.
+        if (!typeInt) {
+            if (const BkvNode* type = BkvFind(stat.children, "type")) {
+                if (type->type == BKV_STRING) {
+                    if (type->strVal == "INT") typeInt = 1;
+                    else if (type->strVal == "FLOAT") typeInt = 2;
+                    else if (type->strVal == "AVGRATE") typeInt = 3;
+                    else if (type->strVal == "ACHIEVEMENTS") typeInt = 4;
+                }
+            }
+        }
         if (const BkvNode* rm = BkvFind(stat.children, "resolution_method"))
             resMeth = (int)rm->intVal;
 
@@ -427,7 +540,7 @@ static void ReconcileLocalConfig(const std::string& cloudRoot, const std::string
     if (!fs::exists(userdataDir, ec)) return;
 
     // Only reconcile current account to prevent cross-account contamination.
-    uint32_t currentAcct = g_accountIdProvider ? g_accountIdProvider() : 0;
+    uint32_t currentAcct = g_diskAccountId;
     if (currentAcct == 0) return;
     std::string acctIdStr = std::to_string(currentAcct);
 
@@ -490,19 +603,9 @@ static void ReconcileLocalConfig(const std::string& cloudRoot, const std::string
             });
             if (vdfLastPlayed == 0 && vdfPlaytime == 0) return true;
 
-            auto cacheIt = g_cache.find(appId);
-            if (cacheIt == g_cache.end()) {
-                LoadAppStats(appId, g_cache[appId]);
-                cacheIt = g_cache.find(appId);
-            } else if (g_diskLoadPending.count(appId)) {
-                // A cached-but-hollow entry from a pre-login access (before the
-                // account was resolved) never loaded its on-disk playtime. The
-                // shortfall math below would treat real playtime as zero and
-                // double-count it. Reload from disk now that the account is known.
-                if (LoadAppStats(appId, cacheIt->second))
-                    g_diskLoadPending.erase(appId);
-            }
-            AppStats& stats = cacheIt->second;
+            // Hydrate both disk and the freshly pulled cloud entry, including
+            // its highest reconciliation revision, before writing a correction.
+            AppStats& stats = GetOrCreateLocked(appId);
 
             bool changed = false;
             if (vdfLastPlayed > stats.playtime.lastPlayedTime) {
@@ -534,20 +637,9 @@ static void ReconcileLocalConfig(const std::string& cloudRoot, const std::string
                 LOG("[Stats] Reconcile app=%u: vdfPlaytime=%u otherTotal=%llu shortfall=%u (perDevice=%zu, forever_before=%u)",
                     appId, vdfPlaytime, (unsigned long long)otherTotal, shortfall,
                     stats.playtime.perDevice.size(), stats.playtime.minutesForever);
-                if (shortfall > 0) {
-                    DevicePlaytime& mig = stats.playtime.perDevice[kMigratedBucket];
-#ifdef _WIN32
-                    mig.windows = shortfall;
-#elif defined(__APPLE__)
-                    mig.mac = shortfall;
-#else
-                    mig.lin = shortfall;
-#endif
-                } else {
-                    // No shortfall: real device buckets already cover the vdf
-                    // playtime. Don't leave (or create) an empty synthetic bucket.
-                    stats.playtime.perDevice.erase(kMigratedBucket);
-                }
+                // Persist a platform-specific zero tombstone when real device
+                // counters cover the baseline. Other platforms are preserved.
+                RecordLocalMigrationReconcile(stats.playtime, shortfall);
                 // Only a floor while we have no day buckets of our own. Steam
                 // leaves Playtime2wks at 0 for namespace apps (its server never
                 // sees them), so this is a no-op there -- and once day tracking
@@ -563,7 +655,7 @@ static void ReconcileLocalConfig(const std::string& cloudRoot, const std::string
 
             RecomputePlaytimeTotals(stats.playtime, /*allowShrink=*/true);
 
-            WriteAppStats(appId, stats, false, /*bypassDiskMerge=*/true);
+            WriteAppStats(appId, stats, true, /*bypassDiskMerge=*/true);
             reconciled++;
             return true;
         });
@@ -639,6 +731,7 @@ bool ResetForAccountSwitch(uint32_t newAccountId) {
     // value. accountId 0 (not-yet-resolved) must never be treated as a switch.
     if (newAccountId == 0) return false;
     if (g_lastSeenAccountId == 0) {
+        ++g_accountGeneration;
         g_lastSeenAccountId = newAccountId;
         g_diskAccountId = newAccountId;
         EnsureAccountDir();
@@ -665,24 +758,16 @@ bool ResetForAccountSwitch(uint32_t newAccountId) {
     for (uint32_t appId : activeApps)
         EndSessionLocked(appId);
 
-    // Push the old account's blob synchronously before clearing state.
-    // g_accountIdProvider already returns newAccountId, so bypass the normal
-    // push path and use the old account ID directly.
-    if (g_accountBlobDirty && g_cloudPushAll) {
-        auto snapshot = g_cloudBlobByApp;
-        auto push = g_cloudPushAll;
-        uint32_t oldAccountId = g_lastSeenAccountId;
-        LOG("[Stats] Account switch: flushing blob for outgoing account %u (%zu app(s))",
-            oldAccountId, snapshot.size());
-        g_accountBlobDirty = false;
-        // Release g_mutex for the blocking push, then re-acquire.
-        lock.unlock();
-        {
-            std::lock_guard<std::mutex> pushLock(g_pushInFlightMutex);
-            push(snapshot);
-        }
-        lock.lock();
+    // Preserve unsaved stats as well as session playtime in the outgoing
+    // account's directory before changing the store-owned account identity.
+    for (const auto& [appId, dirty] : g_dirty) {
+        auto it = g_cache.find(appId);
+        if (dirty && it != g_cache.end()) SaveAppStats(appId, it->second);
     }
+    CloudPushAllFn outgoingPush = g_accountBlobDirty ? g_cloudPushAll : CloudPushAllFn{};
+    const uint32_t oldAccountId = g_diskAccountId;
+    auto outgoingBlob = outgoingPush ? g_cloudBlobByApp : std::unordered_map<uint32_t, std::string>{};
+    auto outgoingResets = g_resetApps;
 
     g_cache.clear();
     g_importAttempted.clear();
@@ -697,9 +782,15 @@ bool ResetForAccountSwitch(uint32_t newAccountId) {
     g_seedDone.store(false, std::memory_order_release);
     g_lastSeenAccountId = newAccountId;
     g_diskAccountId = newAccountId;
+    ++g_accountGeneration;
     EnsureAccountDir();
     // No need to wipe the old account's disk files -- they're in a separate
     // directory (stats/<oldAccountId>/) and won't be read by the new account.
+    lock.unlock();
+    if (outgoingPush) {
+        std::lock_guard<std::mutex> pushLock(g_pushInFlightMutex);
+        outgoingPush(oldAccountId, outgoingBlob, outgoingResets);
+    }
     return true;
 }
 
@@ -717,13 +808,15 @@ void ResetForTesting() {
     g_accountBlobDirty = false;
     g_lastSeenAccountId = 0;
     g_diskAccountId = 0;
+    ++g_accountGeneration;
+    g_seedDone.store(false, std::memory_order_release);
 }
 
 // Import native UserGameStats + schema blobs. Caller holds g_mutex.
 static bool ImportNativeStats(uint32_t appId, AppStats& out,
                               uint32_t nativeAppId = 0) {
-    if (g_steamPath.empty() || !g_accountIdProvider) return false;
-    uint32_t accountId = g_accountIdProvider();
+    if (g_steamPath.empty()) return false;
+    uint32_t accountId = g_diskAccountId;
     if (accountId == 0) return false;
 
     // Schema: appcache/stats/UserGameStatsSchema_<appId>.bin
@@ -868,8 +961,8 @@ private:
 
 // Caller holds g_mutex.
 static bool ExportNativeStats(uint32_t appId, const AppStats& stats) {
-    if (g_steamPath.empty() || !g_accountIdProvider) return false;
-    uint32_t accountId = g_accountIdProvider();
+    if (g_steamPath.empty()) return false;
+    uint32_t accountId = g_diskAccountId;
     if (accountId == 0) return false;
 
     if (stats.stats.empty() && stats.achievements.empty()) return false;
@@ -1018,6 +1111,25 @@ static bool ParseAppStatsJson(const std::string& content, AppStats& out) {
         out.playtime.playtimeMac = (uint32_t)pt["mac"].integer();
         out.playtime.playtimeLinux = (uint32_t)pt["linux"].integer();
 
+        const auto& reconciliation = pt["migration_reconcile"];
+        if (reconciliation.type == Json::Type::Object) {
+            for (const auto& [platform, marker] : reconciliation.objVal) {
+                if (!IsMigrationPlatform(platform) || marker.type != Json::Type::Object) continue;
+                const auto& revision = marker["revision"];
+                const auto& minutes = marker["minutes"];
+                const auto& writer = marker["writer"];
+                if (revision.type != Json::Type::Number || !std::isfinite(revision.number()) ||
+                    revision.number() < 1 || revision.number() > static_cast<double>(kMaxMigrationRevision) ||
+                    std::floor(revision.number()) != revision.number() ||
+                    minutes.type != Json::Type::Number || !std::isfinite(minutes.number()) ||
+                    minutes.number() < 0 || minutes.number() > kMaxPlausiblePlaytimeMinutes ||
+                    std::floor(minutes.number()) != minutes.number() || writer.type != Json::Type::String ||
+                    writer.str().empty() || writer.str().size() > 256) continue;
+                out.playtime.migrationReconcile[platform] = {
+                    static_cast<uint64_t>(revision.number()), writer.str(), static_cast<uint32_t>(minutes.number())};
+            }
+        }
+
         // Per-device sub-totals (authoritative). Object: deviceId -> {windows,mac,linux}.
         const auto& pd = pt["per_device"];
         if (pd.type == Json::Type::Object) {
@@ -1122,6 +1234,17 @@ static std::string BuildAppStatsJson(const AppStats& stats) {
         perDev.objVal[dev] = std::move(d);
     }
     pt.objVal["per_device"] = std::move(perDev);
+    if (!stats.playtime.migrationReconcile.empty()) {
+        Json::Value reconciliation = Json::Object();
+        for (const auto& [platform, marker] : stats.playtime.migrationReconcile) {
+            Json::Value value = Json::Object();
+            value.objVal["revision"] = Json::Number(static_cast<double>(marker.revision));
+            value.objVal["writer"] = Json::String(marker.writer);
+            value.objVal["minutes"] = Json::Number(marker.minutes);
+            reconciliation.objVal[platform] = std::move(value);
+        }
+        pt.objVal["migration_reconcile"] = std::move(reconciliation);
+    }
     root.objVal["playtime"] = std::move(pt);
 
     return Json::Stringify(root);
@@ -1148,7 +1271,6 @@ static const std::string& ThisDeviceId() {
 // playtime. Clamping each bucket here is defense-in-depth: it caps pathological
 // values from ANY merge path -- present or future -- before they enter the sum,
 // independent of the specific bug that produced them.
-static constexpr uint32_t kMaxPlausiblePlaytimeMinutes = 13u * 1000u * 1000u; // ~24.7 yrs
 
 static constexpr uint32_t kSecondsPerDay = 24u * 60 * 60;
 static constexpr uint32_t kTwoWeekDays = 14;
@@ -1184,6 +1306,10 @@ static uint32_t PruneAndSumRecentDays(PlaytimeData& pt) {
 
 // Recompute the derived totals from the authoritative per-device sub-totals.
 static void RecomputePlaytimeTotals(PlaytimeData& pt, bool allowShrink) {
+    ApplyMigrationReconcile(pt);
+    // An explicit tombstone can legitimately remove the final synthetic
+    // bucket, so a stale derived total must not survive the now-empty map.
+    allowShrink = allowShrink || !pt.migrationReconcile.empty();
     // Clamp each per-device platform bucket to a physically plausible ceiling so
     // one corrupt sub-total cannot inflate the aggregate. This mutates perDevice
     // (the merge source of truth) so the cap also survives the next round-trip.
@@ -1264,7 +1390,7 @@ static bool IsLegacyDeviceKey(const std::string& key) {
     return key.rfind("__legacy_", 0) == 0;
 }
 
-// Recomputed each launch from localconfig; never max-merge from external sources.
+// Recomputed from localconfig; external changes require a reconciliation marker.
 static bool IsReconcileOwnedKey(const std::string& key) {
     return key == "__migrated_localconfig";
 }
@@ -1274,7 +1400,7 @@ static bool IsSyntheticKey(const std::string& key) {
 }
 
 // Union-merge playtime (max per device+platform). Legacy-only blobs are discounted
-// by real-device totals; reconcile-owned buckets are never adopted from src.
+// by real-device totals; imported baselines require explicit reconciliation markers.
 static void MergePlaytime(PlaytimeData& dst, const PlaytimeData& src) {
     bool srcHasRealKeys = false;
     for (const auto& [dev, sdp] : src.perDevice) {
@@ -1295,6 +1421,19 @@ static void MergePlaytime(PlaytimeData& dst, const PlaytimeData& src) {
         for (const auto& [day, mins] : sdp.days)
             ddp.days[day] = (std::max)(ddp.days[day], mins);
     }
+
+    // Only explicit reconciliation records can replace an imported baseline.
+    // Plain absence remains non-authoritative for older/partial snapshots.
+    // Revisions are Lamport counters; writer provides a deterministic tie-break.
+    for (const auto& [platform, incoming] : src.migrationReconcile) {
+        if (!IsMigrationPlatform(platform)) continue;
+        auto found = dst.migrationReconcile.find(platform);
+        if (found == dst.migrationReconcile.end() ||
+            std::tie(incoming.revision, incoming.writer, incoming.minutes) >
+            std::tie(found->second.revision, found->second.writer, found->second.minutes))
+            dst.migrationReconcile[platform] = incoming;
+    }
+    ApplyMigrationReconcile(dst);
 
     // Per-platform sums of already-attributed minutes, for the legacy discount.
     // Includes both real device keys AND the __migrated_localconfig bucket: a
@@ -1610,33 +1749,49 @@ static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
 }
 
 // Push account blob if dirty. Serialized, detached worker (curl blocks).
-static void PushAccountBlobIfDirty() {
+static void PushAccountBlobIfDirty(uint64_t expectedGeneration = 0) {
     CloudPushAllFn push;
     std::unordered_map<uint32_t, std::string> snapshot;
+    std::unordered_set<uint32_t> resetApps;
     uint32_t snapshotAccountId;
+    uint64_t snapshotGeneration;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (!g_accountBlobDirty || !g_cloudPushAll) return;
-        if (!g_accountIdProvider) return;
-        snapshotAccountId = g_accountIdProvider();
+        if (expectedGeneration && g_accountGeneration != expectedGeneration) return;
+        snapshotAccountId = g_diskAccountId;
         if (snapshotAccountId == 0) return;
+        snapshotGeneration = g_accountGeneration;
         push = g_cloudPushAll;
         snapshot = g_cloudBlobByApp;     // copy under lock
+        resetApps.swap(g_resetApps);
         g_accountBlobDirty = false;       // clear before releasing (re-set on later change)
     }
-    std::thread([push = std::move(push), snapshot = std::move(snapshot), snapshotAccountId]() {
-        std::lock_guard<std::mutex> pushLock(g_pushInFlightMutex);
-        {
-    std::unique_lock<std::mutex> lock(g_mutex);
-            uint32_t currentAcct = g_accountIdProvider ? g_accountIdProvider() : 0;
-            if (currentAcct != snapshotAccountId) {
-                LOG("[Stats] PushAccountBlob ABORTED: account switched %u -> %u between snapshot and push",
-                    snapshotAccountId, currentAcct);
-                return;
+    try {
+        // Register before creating the thread, not inside the callback: queued
+        // workers waiting for g_pushInFlightMutex must also block shutdown.
+        auto pending = std::make_shared<PendingCloudPush>();
+        std::thread([pending, push, snapshot, resetApps, snapshotAccountId]() {
+            try {
+                std::lock_guard<std::mutex> pushLock(g_pushInFlightMutex);
+                // Destinations/reset markers never come from mutable live state.
+                push(snapshotAccountId, snapshot, resetApps);
+            } catch (const std::exception& error) {
+                LOG("[Stats] Cloud push callback failed: %s", error.what());
+            } catch (...) {
+                LOG("[Stats] Cloud push callback failed with an unknown exception");
             }
+        }).detach();
+        // The shared token is released on normal completion, callback exception,
+        // allocation failure, and failure to create the std::thread.
+    } catch (const std::exception& error) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_accountGeneration == snapshotGeneration) {
+            g_accountBlobDirty = true;
+            g_resetApps.insert(resetApps.begin(), resetApps.end());
         }
-        push(snapshot);
-    }).detach();
+        LOG("[Stats] Could not queue cloud snapshot: %s", error.what());
+    }
 }
 
 void SaveAppStats(uint32_t appId, const AppStats& stats) {
@@ -1652,7 +1807,7 @@ static void EnsureNativeImportLocked(uint32_t appId, AppStats& stats) {
     if (!stats.stats.empty() && !stats.schema.empty()) return;
     // Retry if schema is still missing (may have been written after first try).
     if (g_importAttempted.count(appId) && !stats.schema.empty()) return;
-    if (!g_accountIdProvider || g_accountIdProvider() == 0) {
+    if (g_diskAccountId == 0) {
         // accountId not ready yet (not logged in) -- don't mark attempted; retry later.
         return;
     }
@@ -1697,7 +1852,7 @@ static void EnsureNativeImportLocked(uint32_t appId, AppStats& stats) {
 // Re-import native blob, merging new unlocks. Caller holds mutex.
 static bool ReimportNativeStatsLocked(uint32_t appId, AppStats& stats,
                                       uint32_t nativeAppId = 0) {
-    if (!g_accountIdProvider || g_accountIdProvider() == 0) return false;
+    if (g_diskAccountId == 0) return false;
 
     AppStats native;
     if (!ImportNativeStats(appId, native, nativeAppId)) return false;
@@ -1807,11 +1962,14 @@ void ResetStats(uint32_t appId) {
 }
 
 // Migrate legacy per-app blobs into the consolidated account blob.
-static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
+static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds, uint64_t generation) {
     CloudPullLegacyFn pullLegacy;
     std::vector<uint32_t> missing;
+    uint32_t accountId;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_diskAccountId || g_accountGeneration != generation) return;
+        accountId = g_diskAccountId;
         if (!g_cloudPullLegacy) return;
         pullLegacy = g_cloudPullLegacy;
         for (uint32_t appId : appIds) {
@@ -1821,11 +1979,13 @@ static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
         }
     }
     for (uint32_t appId : missing) {
-        std::string legacy = pullLegacy(appId);   // network, off-lock
+        if (!AccountGenerationMatches(generation)) return;
+        std::string legacy = pullLegacy(accountId, appId);   // network, off-lock
         if (legacy.empty()) continue;
         AppStats parsed;
         if (!ParseAppStatsJson(legacy, parsed)) continue;
         std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_accountGeneration != generation) return;
         // Re-check: another path may have populated it while we were off-lock.
         if (g_cloudBlobByApp.find(appId) != g_cloudBlobByApp.end()) continue;
         g_cloudBlobByApp[appId] = legacy;
@@ -1848,11 +2008,13 @@ static bool ParseLegacyPlaytimeBin(const std::string& content, uint32_t& mins,
 }
 
 // Fold legacy playtime (shortfall above existing buckets). No g_mutex.
-static void ApplyLegacyPlaytime(uint32_t appId, uint32_t mins,
-                                uint32_t lastPlayed, uint32_t twoWks) {
+static bool ApplyLegacyPlaytime(uint32_t appId, uint32_t mins,
+                                uint32_t lastPlayed, uint32_t twoWks,
+                                uint64_t generation) {
     static const std::string kMigratedBucket = "__migrated_localconfig";
-    if (mins == 0) return;
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_diskAccountId || g_accountGeneration != generation) return false;
+    if (mins == 0) return true;
     AppStats& stats = GetOrCreateLocked(appId);
 
     // Total already represented by every bucket OTHER than the migrated one.
@@ -1874,16 +2036,9 @@ static void ApplyLegacyPlaytime(uint32_t appId, uint32_t mins,
     // Only the part of the .bin total not already covered elsewhere.
     uint32_t shortfall = (mins > otherTotal) ? (uint32_t)(mins - otherTotal) : 0u;
 
-    DevicePlaytime& mig = stats.playtime.perDevice[kMigratedBucket];
-    // Set the bucket to the shortfall (recomputed each run, not a running max) so the
-    // v2 repair can shrink a previously double-counted bucket (402 -> 0).
-#ifdef _WIN32
-    mig.windows = shortfall;
-#elif defined(__APPLE__)
-    mig.mac = shortfall;
-#else
-    mig.lin = shortfall;
-#endif
+    // Legacy recovery is also an authoritative baseline calculation. Record the
+    // host platform's residual, including zero, without erasing other platforms.
+    RecordLocalMigrationReconcile(stats.playtime, shortfall);
     stats.playtime.minutesLastTwoWeeks =
         (std::max)(stats.playtime.minutesLastTwoWeeks, twoWks);
     if (lastPlayed > stats.playtime.lastPlayedTime)
@@ -1894,23 +2049,34 @@ static void ApplyLegacyPlaytime(uint32_t appId, uint32_t mins,
     WriteAppStats(appId, stats, true, /*bypassDiskMerge=*/true);
     LOG("[Stats] Migrated legacy playtime app %u: .bin=%u, other=%llu -> +%u (forever now %u)",
         appId, mins, (unsigned long long)otherTotal, shortfall, stats.playtime.minutesForever);
+    return true;
 }
 
 // Migrate 2.2.x Playtime/*.bin format. Done-marker prevents reruns.
-static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
+static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds, uint64_t generation) {
     std::error_code ec;
+    uint32_t currentAcct;
+    std::string accountDirectory, cloudRoot;
+    CloudPullLegacyPlaytimeFn pullPt;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_diskAccountId || g_accountGeneration != generation) return;
+        currentAcct = g_diskAccountId;
+        accountDirectory = AccountStatsDir();
+        cloudRoot = g_cloudRoot;
+        pullPt = g_cloudPullLegacyPlaytime;
+    }
 
-    // Pass 1: global marker for local scan. Pass 2: per-app markers for cloud.
-    fs::path donePath = FileUtil::Utf8ToPath(g_storageRoot) / ".legacy_playtime_migrated_v2";
-    fs::path cloudMarkerDir = FileUtil::Utf8ToPath(g_storageRoot) / ".legacy_pt_cloud_v2";
+    // Both local and cloud migration markers belong to the captured account.
+    fs::path donePath = FileUtil::Utf8ToPath(accountDirectory) / ".legacy_playtime_migrated_v2";
+    fs::path cloudMarkerDir = FileUtil::Utf8ToPath(accountDirectory) / ".legacy_pt_cloud_v2";
     bool pass1Done = fs::exists(donePath, ec);
 
     // Pass 1: local .bin files (fast, no network). Only process the CURRENT
     // account's directory to avoid cross-account contamination.
-    if (!pass1Done && !g_cloudRoot.empty()) {
-        uint32_t currentAcct = g_accountIdProvider ? g_accountIdProvider() : 0;
+    if (!pass1Done && !cloudRoot.empty()) {
         if (currentAcct != 0) {
-            fs::path ptDir = FileUtil::Utf8ToPath(g_cloudRoot) / "storage"
+            fs::path ptDir = FileUtil::Utf8ToPath(cloudRoot) / "storage"
                 / std::to_string(currentAcct) / "0" / "Playtime";
             if (fs::exists(ptDir, ec)) {
                 for (auto& entry : fs::directory_iterator(ptDir, ec)) {
@@ -1930,8 +2096,8 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
                                         std::istreambuf_iterator<char>());
                     f.close();
                     uint32_t mins, lastPlayed, twoWks;
-                    if (ParseLegacyPlaytimeBin(content, mins, lastPlayed, twoWks))
-                        ApplyLegacyPlaytime(appId, mins, lastPlayed, twoWks);
+                    if (ParseLegacyPlaytimeBin(content, mins, lastPlayed, twoWks) &&
+                        !ApplyLegacyPlaytime(appId, mins, lastPlayed, twoWks, generation)) return;
                     std::error_code renEc;
                     fs::path v2 = ptDir / (num + ".bin.migrated.v2");
                     fs::rename(entry.path(), v2, renEc);
@@ -1941,16 +2107,12 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
     }
 
     // Mark pass 1 done so the whole-disk scan never repeats.
+    if (!AccountGenerationMatches(generation)) return;
     if (!pass1Done)
         std::ofstream(donePath.string(), std::ios::trunc) << "1";
 
     // Pass 2: cloud copies (the .bin may exist only in the cloud). Per-app guarded:
     // skip apps already recovered, retry the rest. Max-merge prefers higher local/cloud.
-    CloudPullLegacyPlaytimeFn pullPt;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        pullPt = g_cloudPullLegacyPlaytime;
-    }
     if (!pullPt) return;
     ec.clear();   // ec was threaded through pass-1 fs calls; only trust it fresh
     fs::create_directories(cloudMarkerDir, ec);
@@ -1967,6 +2129,7 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
     static const int kMaxTries = 8;
     for (uint32_t appId : appIds) {
         if (appId == 0) continue;
+        if (!AccountGenerationMatches(generation)) return;
         fs::path mk = cloudMarkerDir / std::to_string(appId);
         int tries = 0;
         {
@@ -1978,7 +2141,8 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
                 try { tries = std::stoi(s); } catch (...) {}
             }
         }
-        std::string json = pullPt(appId);          // network, off-lock
+        std::string json = pullPt(currentAcct, appId);          // network, off-lock
+        if (!AccountGenerationMatches(generation)) return;
         if (json.empty()) {
             if (++tries >= kMaxTries)
                 std::ofstream(mk.string(), std::ios::trunc) << "done";  // give up
@@ -1987,8 +2151,8 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
             continue;
         }
         uint32_t mins, lastPlayed, twoWks;
-        if (ParseLegacyPlaytimeBin(json, mins, lastPlayed, twoWks))
-            ApplyLegacyPlaytime(appId, mins, lastPlayed, twoWks);
+        if (ParseLegacyPlaytimeBin(json, mins, lastPlayed, twoWks) &&
+            !ApplyLegacyPlaytime(appId, mins, lastPlayed, twoWks, generation)) return;
         std::ofstream(mk.string(), std::ios::trunc) << "done";          // recovered
         LOG("[Stats] Cloud legacy playtime recovered app %u (%u min)", appId, mins);
     }
@@ -1996,7 +2160,7 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds) {
 
 void SeedApps(const std::vector<uint32_t>& appIds) {
     // Wait for g_diskAccountId so disk I/O is account-scoped (bg thread, safe to block).
-    if (g_diskAccountId == 0) {
+    if (GetDiskAccountId() == 0) {
         uint32_t acct = 0;
         for (int i = 0; i < 60; ++i) {
             {
@@ -2008,33 +2172,39 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
         }
         if (acct == 0) {
             LOG("[Stats] SeedApps: no accountId after 30 s, aborting");
-            g_seedDone.store(true, std::memory_order_release);
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (!g_diskAccountId) g_seedDone.store(true, std::memory_order_release);
             g_seedCv.notify_all();
             return;
         }
         ResetForAccountSwitch(acct);
     }
+    const uint64_t generation = AccountGeneration();
+    // Observe the highest remote reconciliation revision before producing any
+    // local correction. GetOrCreateLocked hydrates this cache for each app.
+    RefreshCloudBlobCache(generation);
     // Reconcile playtime from localconfig.vdf for the CURRENT account only.
     // Deferred from Init (where accountId is unknown) to here (post-login).
     {
         std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_diskAccountId || g_accountGeneration != generation) return;
         ReconcileLocalConfig(g_cloudRoot, g_steamPath);
     }
-    // One network read for the whole account, not one per app. GetOrCreate then
-    // reads each app's entry from the cached blob (no further network).
-    RefreshCloudBlobCache();
     // Recover stats stranded under the old per-app cloud layout.
-    MigrateLegacyBlobs(appIds);
+    MigrateLegacyBlobs(appIds, generation);
     // Recover playtime from the very first 2.2.x per-app .bin format (local+cloud).
-    MigrateLegacyPlaytimeBins(appIds);
+    MigrateLegacyPlaytimeBins(appIds, generation);
     for (uint32_t appId : appIds) {
         if (appId == 0) continue;
-        GetOrCreate(appId);  // merges cached cloud blob + imports native + loads local
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_accountGeneration != generation) return;
+        GetOrCreateLocked(appId);  // merges cached cloud blob + imports native + loads local
     }
     // Write .bin files for SLSsteam's NO_CONNECTION fallback — only when
     // achievement sync is on (the .bin carries achievement state, not playtime).
     if (MetadataSync::syncAchievements.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_accountGeneration != generation) return;
         for (uint32_t appId : appIds) {
             if (appId == 0) continue;
             auto it = g_cache.find(appId);
@@ -2044,10 +2214,14 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
     }
     // SeedApps also materializes imported native stats; flush the account blob
     // once so newly-seeded local stats reach the cloud.
-    PushAccountBlobIfDirty();
+    PushAccountBlobIfDirty(generation);
 
     // Signal waiters (HandleGetUserStats blocks until seed completes).
-    g_seedDone.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_accountGeneration != generation) return;
+        g_seedDone.store(true, std::memory_order_release);
+    }
     g_seedCv.notify_all();
     LOG("[Stats] SeedApps complete (%zu app(s)); waiters released", appIds.size());
 }
@@ -2063,9 +2237,10 @@ void RetryNativeImportsAfterLogin() {
     // Needs a resolved accountId; the whole point is to run AFTER login so the
     // import that the boot-time sweep skipped (accountReady=0) can succeed.
     std::string steamPath;
+    uint64_t generation;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        if (!g_accountIdProvider || g_accountIdProvider() == 0) {
+        if (g_diskAccountId == 0) {
             LOG("[Stats] RetryNativeImports: accountId not ready, skipping");
             return;
         }
@@ -2074,6 +2249,7 @@ void RetryNativeImportsAfterLogin() {
             return;
         }
         steamPath = g_steamPath;
+        generation = g_accountGeneration;
     }
 
     // Enumerate native schema blobs: appcache/stats/UserGameStatsSchema_<appId>.bin.
@@ -2105,11 +2281,12 @@ void RetryNativeImportsAfterLogin() {
             appId = appId * 10 + (uint32_t)(c - '0');
         }
         if (!numeric || appId == 0) continue;
-        if (!g_isNamespaceApp(appId)) continue;
-        ++considered;
         // Sample emptiness before/after the import under one lock hold so only an
         // empty->populated transition counts as a genuine new import.
         std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_accountGeneration != generation) return;
+        if (!g_isNamespaceApp || !g_isNamespaceApp(appId)) continue;
+        ++considered;
         auto preIt = g_cache.find(appId);
         bool hadData = preIt != g_cache.end() &&
                        (!preIt->second.stats.empty() || !preIt->second.schema.empty());
@@ -2125,12 +2302,14 @@ void RetryNativeImportsAfterLogin() {
 
 std::vector<uint32_t> RefreshFromCloud(const std::vector<uint32_t>& appIds) {
     std::vector<uint32_t> changed;
+    const uint64_t generation = AccountGeneration();
     // One network read for the whole account, then iterate from the cache.
-    if (!RefreshCloudBlobCache()) return changed;
+    if (!RefreshCloudBlobCache(generation)) return changed;
     for (uint32_t appId : appIds) {
         if (appId == 0) continue;
 
         std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_accountGeneration != generation) return {};
         if (g_resetApps.count(appId)) continue;
         AppStats cloudStats;
         std::string cloud = CloudJsonForAppLocked(appId);
