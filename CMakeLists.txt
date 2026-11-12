@@ -473,6 +473,19 @@ if(TARGET Frida::Gum AND EXISTS "${CMAKE_SOURCE_DIR}/tests/linux64_core_tests.cp
     add_test(NAME linux64_core_tests COMMAND linux64_core_tests)
 endif()
 
+if(TARGET CloudRedirect::NativeHttp)
+    add_executable(linux_tls_lifecycle_tests
+        tests/linux_tls_lifecycle_tests.cpp
+        src/platform/linux/http_transport_linux.cpp)
+    target_include_directories(linux_tls_lifecycle_tests PRIVATE src/common src/platform/linux)
+    target_compile_definitions(linux_tls_lifecycle_tests PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+    target_compile_options(linux_tls_lifecycle_tests PRIVATE -UNDEBUG)
+    target_link_libraries(linux_tls_lifecycle_tests PRIVATE CloudRedirect::NativeHttp)
+    target_link_options(linux_tls_lifecycle_tests PRIVATE -Wl,--exclude-libs,ALL)
+    add_test(NAME linux_tls_lifecycle_tests COMMAND linux_tls_lifecycle_tests)
+    set_tests_properties(linux_tls_lifecycle_tests PROPERTIES TIMEOUT 30)
+endif()
+
 if(UNIX AND EXISTS "${CMAKE_SOURCE_DIR}/tests/linux_installer_tests.py")
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME linux_installer_tests

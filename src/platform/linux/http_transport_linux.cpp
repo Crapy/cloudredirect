@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <curl/curl.h>
+#include <openssl/ssl.h>
 
 static constexpr size_t kMaxResponseSize = 64 * 1024 * 1024;
 
@@ -81,6 +82,14 @@ static bool InitCurl() {
     std::lock_guard<std::mutex> lock(g_curlInitMutex);
     if (g_curlInitDone) return true;
 
+    // Our exit handler drains final uploads after Steam begins exiting. OpenSSL
+    // otherwise registers a later atexit handler here and destroys TLS first.
+    // These statically linked, hidden OpenSSL/curl globals are process-lived;
+    // transport Shutdown deliberately leaves them alive for all upload workers.
+    if (OPENSSL_init_ssl(OPENSSL_INIT_NO_ATEXIT, nullptr) != 1) {
+        LOG("[HTTP] OpenSSL initialization failed");
+        return false;
+    }
     CURLcode rc = curl_global_init(CURL_GLOBAL_ALL);
     if (rc != CURLE_OK) {
         LOG("[HTTP] curl_global_init failed: %d", (int)rc);

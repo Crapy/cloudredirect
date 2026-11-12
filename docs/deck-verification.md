@@ -109,44 +109,68 @@ For Deep Rock Galactic: Survivor (app `2321470`):
   original ELF32/ELF64 incompatibility. The user approved backing up SLSsteam's
   configuration and setting `SafeMode: no`. Subsequent native startup, Gaming
   Mode and suspend/resume checks passed as described above.
-- A reproducible Steam shutdown crash remains in the tested `1f4700b5...` native
+- A Steam shutdown crash was reproduced in the tested `1f4700b5...` native
   library. Requesting normal Steam shutdown at `00:45:10` terminated Steam with
   `SIGABRT`. The symbolized CloudRedirect/Gum stack shows a Gum transaction
   attempting to patch hook memory during teardown after Steam had unmapped
   `steamclient.so`. Earlier smoke crashes at approximately `00:01`, `00:02` and
-  `00:15` follow the same path. Successful startup and game save/quit checks do
-  not establish a clean Steam shutdown; the shutdown fix and its live regression
-  test are still pending.
+  `00:15` follow the same path. This crash was subsequently fixed and checked on
+  the Deck with the `9295f56` candidate described below.
 - A separate `gamescope` process crashed during a mode change at approximately
   `00:41`. Its stack ran through libseat and libsystemd/sd-bus with assertion
   `(size_t) k <= need - bus->rbuffer_size` in `bus-socket.c:1458`. This is a
   different process and stack from the injected Steam shutdown abort. The
   available trace does not establish its root cause or prove an upstream fault.
 
+## Shutdown-fix candidate `9295f56`
+
+- The matched native build reports version `2.6.6+9295f56`; all nine automated
+  test suites passed. Its library SHA-256 is
+  `645643342bedd8d933c0bf9a9e06ae6fc7b4baf9a1587047d4590101acf34db5`.
+- On the Deck, the installer rollback restored the previous `1f4700b5...`
+  library exactly, and the new matched pair was reinstalled. All 16 recorded
+  configuration/save-file SHA-256 hashes remained unchanged.
+- After restart, the new native pair reported ready at `00:58:22`. A requested
+  normal Steam shutdown at `00:59:42` completed: no Steam process remained and
+  no new core dump appeared. The cleanup path recognized unmapped Steam hook
+  targets and avoided the Gum patch transaction that caused the earlier abort.
+- A matched private Flatpak was built with SHA-256
+  `188828e2b74b766abbfbc2b557e3de6eec7df0a28a45b257dce570b0660c0c86`.
+  Re-importing the exported bundle verified the embedded native hashes, private
+  app identity, version and license files. This records packaging validation;
+  it does not assert a new on-device UI check of that bundle.
+- Shutdown exposed a separate TLS failure: the exit-time provider operation
+  returned curl error 35. A network-free reproduction against the pinned static
+  OpenSSL build confirmed automatic crypto cleanup running before
+  CloudRedirect's final network flush. The fix to suppress that premature
+  automatic cleanup and the production regression test are in progress.
+- Gaming Mode, suspend/resume and the user gameplay roundtrip above were
+  exercised with `1f4700b5...`; they have not been repeated against `9295f56`.
+
 Automated native, hook, installer and UI checks are recorded by the build/test
 tools. The live results above distinguish the earlier smoke tests from checks
-of the exact migration-repair pair identified by SHA-256. That pair has a
-confirmed shutdown defect and is not a completed release. A subsequent narrow
-schema-parser fix adds fallback support for string statistic types when a schema
-omits numeric `type_int`; it also requires its final build and deployment checks.
-The recorded live results precede these fixes and do not demonstrate a new
-natural achievement unlock or every statistic merge type.
+of the exact candidates identified by SHA-256. Candidate `9295f56` includes the
+hook-teardown repair and string statistic-type fallback for schemas without
+numeric `type_int`. Its Steam exit crash is fixed, but the remaining shutdown
+TLS defect prevents treating it as a completed release. None of these checks
+demonstrates a new natural achievement unlock or every statistic merge type.
 
 ## Remaining acceptance checks
 
-- Fix and regression-test the confirmed hook-teardown abort. On the Deck, check
-  that a requested normal Steam shutdown exits without a new abort/core dump,
-  then verify restart and hooks ready. Repeat the relevant mode-change checks
-  and inspect the separate gamescope failure if it recurs.
-- Build and test the shutdown and string statistic-type fixes, package the
-  resulting matched native pair and private Flatpak, then confirm the deployed
-  artifact's identity and readiness. Recheck the private UI's displayed status
-  against that rebuilt pair.
+- Finish and regression-test the TLS cleanup-order fix. Verify the exit-time
+  provider flush succeeds on the Deck and that normal Steam shutdown still
+  completes without a new abort/core dump.
+- Build and test the final native pair and matching private Flatpak, then
+  confirm the deployed artifact's identity and readiness. Recheck the private
+  UI's displayed status against that rebuilt pair.
+- Repeat the relevant Gaming Mode and suspend/resume checks on the final pair;
+  inspect the separate gamescope failure if it recurs.
 - A new natural achievement/stat change remains untested. The preserved
   six-statistics/six-block snapshot and playtime changes do not demonstrate a
   newly earned achievement or all statistic merge semantics.
-- Recheck rollback/reinstallation of the final pair while Steam is closed,
-  preserving configuration and saves. The earlier smoke-pair rollback passed.
+- The installer rollback/reinstallation passed for `9295f56`, preserving the
+  recorded configuration and saves; record the final deployed pair's hashes
+  after the TLS fix.
 
 Verification is still in progress. Do not label the final release complete until
 the outstanding checks have either passed or are explicitly reported as untested.

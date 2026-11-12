@@ -72,8 +72,9 @@ save roundtrips by SHA-256, explicit RemoteStorage write/read/delete, playtime
 updates, Gaming Mode, and suspend/resume. Existing statistics and achievement
 data were preserved; a newly earned achievement and every statistic merge type
 have not been demonstrated. The verification record identifies the exact tested
-binary. That candidate has a confirmed Steam shutdown abort during hook teardown;
-the fix, rebuilt packages and live shutdown regression check are still pending.
+binaries. Candidate `9295f56` fixes the Steam shutdown abort and passed a normal
+exit on the Deck. A separate shutdown TLS cleanup-order fix and its final build
+and live verification are still pending.
 
 Set `DisableCloud: No` in the SLSsteam config and list the games to sync under
 `AdditionalApps`. Use the private CloudRedirect companion app to configure
