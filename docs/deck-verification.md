@@ -184,15 +184,34 @@ For Deep Rock Galactic: Survivor (app `2321470`):
   confirmed version `2.6.6+8de3a14`, the exact `0daa1115...` installed library,
   and ready cloud, statistics and playtime hooks. No new core dump appeared
   from the `01:08:25` baseline through this mode transition.
+- The user completed a normal Gaming Mode run from `01:11:50` to `01:14:25`
+  with this final build. Playtime increased from 542 to 544 minutes and the
+  live Steam UI response was applied. Synchronization reached cloud change
+  number 28. An isolated Google Drive CLI download succeeded; all four active
+  slot-1 save files matched the provider downloads by SHA-256. Provider playtime
+  matched the local 544 minutes, and all statistics/achievement data matched.
+  No new core dump appeared through the run.
+- That run did not demonstrate a changed Steam statistic or new achievement.
+  Steam's statistics log reported that `StoreUserStats` needed no upload;
+  `DiveCount` remained zero and the six statistics/six achievement blocks were
+  unchanged. The game's achievement attempt concerned an already-unlocked
+  Scout achievement.
+- A subsequent guarded SDK probe verified effective app `2321470` before both
+  checks. `RequestCurrentStats` returned success. Reading and setting the
+  unchanged `DiveCount` value of zero, then calling `StoreStats`, also returned
+  success, but no corresponding new callback or emission was observed. This
+  neither establishes fresh capture nor demonstrates a port failure; no game
+  statistic or achievement value was advanced by the probe.
 
 ## Verification limits
 
-- Final Gaming Mode startup passed. The recorded suspend/resume and user
-  gameplay roundtrip used the earlier `1f4700b5...` build; they have not been
-  repeated with `8de3a14`.
-- A new natural achievement/stat change remains untested. The preserved
-  six-statistics/six-block snapshot and playtime changes do not demonstrate a
-  newly earned achievement or all statistic merge semantics.
+- Final Gaming Mode startup and gameplay/save roundtrip passed. The recorded
+  suspend/resume used the earlier `1f4700b5...` build and has not been repeated
+  with `8de3a14`.
+- Fresh natural achievement/stat capture remains unproven: the completed run
+  produced no observable changed Steam statistic or newly earned achievement.
+  The preserved six-statistics/six-block snapshot, unchanged-value SDK probe
+  and playtime changes do not establish this path or all merge semantics.
 - The installer rollback/reinstallation passed for `9295f56`, preserving the
   recorded configuration and saves. The final deployed artifact hashes are
   recorded above.

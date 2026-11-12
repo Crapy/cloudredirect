@@ -67,16 +67,19 @@ before hooks are installed. A Steam update may require a new verified profile;
 see [binding evidence](docs/linux64-bindings.md) and
 [Deck verification](docs/deck-verification.md).
 
-Live Steam Deck checks with Deep Rock Galactic: Survivor verified Google Drive
-save roundtrips by SHA-256, explicit RemoteStorage write/read/delete, playtime
-updates, Gaming Mode, and suspend/resume. Existing statistics and achievement
-data were preserved; a newly earned achievement and every statistic merge type
-have not been demonstrated. The verification record identifies the exact tested
-binaries. Build `8de3a14` passed all ten automated suites and live Deck startup,
-normal Steam shutdown and exit-time provider access without a new core dump or
-TLS error. The installed private app correctly reports its version and the
-installed-but-not-loaded state while Steam is closed. See the verification
-record for the build-specific gameplay and suspend/resume coverage.
+Build `8de3a14` passed all ten automated suites and live Steam Deck checks with
+Deep Rock Galactic: Survivor. Gaming Mode gameplay produced four saves whose
+SHA-256 hashes matched fresh Google Drive downloads, and playtime increased
+from 542 to 544 minutes locally and in the provider. Normal Steam shutdown and
+exit-time provider access completed without a new core dump or TLS error. The
+installed private app correctly reports its version and whether Steam is loaded.
+
+Existing statistics and achievements were preserved. Fresh stat/achievement
+capture remains unproven: the completed run produced no observable changed Steam
+statistic or new unlock. Explicit RemoteStorage write/read/delete and
+suspend/resume passed on the earlier candidate; suspend/resume has not been
+repeated with the final build. The verification record identifies each tested
+binary and the limits of these checks.
 
 Set `DisableCloud: No` in the SLSsteam config and list the games to sync under
 `AdditionalApps`. Use the private CloudRedirect companion app to configure
