@@ -7,6 +7,7 @@
 #include "hook_lifecycle.h"
 #include <frida-gum.h>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <unistd.h>
 
@@ -17,6 +18,18 @@ static_assert(sizeof(void*) == 8, "The Linux Steam client requires x86-64");
 constexpr uintptr_t kSend = 0x11a8490;
 constexpr size_t kMessageType = 0x28;
 constexpr size_t kMessageBody = 0x38;
+// Remove() runs during Steam's exit, when a thread can stay parked inside the
+// hooked Send (a blocked socket) for good. Never wait on it without a limit.
+constexpr auto kDrainTimeout = std::chrono::seconds(2);
+
+template <typename Done>
+bool WaitUntil(Done done, std::chrono::steady_clock::time_point deadline) {
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        usleep(1000);
+    }
+    return true;
+}
 struct Runtime {
     std::atomic<SerializeBodyFn> serializer{nullptr};
     std::atomic<AccountContextFn> accountContext{nullptr};
@@ -136,13 +149,16 @@ void Remove(bool processExiting) {
     std::lock_guard<std::mutex> lock(State().installMutex);
     State().stopping.store(true);
     if (!State().listener) return;
+    const auto deadline = std::chrono::steady_clock::now() + kDrainTimeout;
     if (State().retainedForExit ||
         (processExiting && LinuxHookLifecycle::HasUnmappedPage(State().target, 32))) {
         // Gum aborts if transaction teardown tries to restore an unmapped
         // prologue. At process exit the OS owns cleanup; retain all Gum refs so
         // disposal cannot schedule that same invalid patch indirectly.
         State().retainedForExit = true;
-        while (State().activeCallbacks.load() != 0) usleep(1000);
+        if (!WaitUntil([] { return State().activeCallbacks.load() == 0; }, deadline))
+            LOG("[Stats] %u send observer callback(s) still active after 2 s; continuing shutdown",
+                State().activeCallbacks.load());
         LOG("[Stats] Steam send target is unmapped at process exit; stopped Gum state retained");
         return;
     }
@@ -150,7 +166,14 @@ void Remove(bool processExiting) {
     gum_interceptor_detach(State().interceptor, State().listener);
     gum_interceptor_end_transaction(State().interceptor);
     // Called from the shutdown worker, never from an instrumented invocation.
-    while (!gum_interceptor_flush_listener(State().interceptor, State().listener)) usleep(1000);
+    if (!WaitUntil([] { return gum_interceptor_flush_listener(State().interceptor, State().listener) != FALSE; },
+                   deadline)) {
+        // A thread is still inside the hooked Send. Releasing the listener now
+        // could free it under that thread: keep the Gum state, as at exit.
+        State().retainedForExit = true;
+        LOG("[Stats] Send observer still in use after 2 s; detached, Gum state retained");
+        return;
+    }
     g_object_unref(State().listener);
     g_object_unref(State().interceptor);
     State().listener = nullptr;

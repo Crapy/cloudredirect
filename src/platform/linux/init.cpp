@@ -16,10 +16,15 @@
 #include <cstring>
 #include <fstream>
 #include <pthread.h>
+#include <spawn.h>
+#include <string_view>
 #include <unistd.h>
 #include <sys/wait.h>
 #include <dlfcn.h>
 #include <cstdlib>
+#include <vector>
+
+extern char** environ;
 
 #ifndef CR_VERSION_STRING
 #define CR_VERSION_STRING "unknown"
@@ -52,32 +57,42 @@ static bool ConfigBool(const char* name, bool fallback) {
 
 static void Notify(const char* message) {
     if (!ConfigBool("notifications_enabled", true)) return;
-    // Double-fork and reap our intermediate child; do not change SIGCHLD for Steam.
-    const pid_t child = fork();
-    if (child == 0) {
-        const pid_t notification = fork();
-        if (notification != 0) _exit(notification < 0 ? 1 : 0);
-        execlp("notify-send", "notify-send", "-t", "5000", "CloudRedirect", message, nullptr);
-        _exit(1);
-    }
-    if (child > 0) { int status; while (waitpid(child, &status, 0) < 0 && errno == EINTR) {} }
+    // fork() in multithreaded Steam runs every atfork handler and leaves the
+    // child holding whatever locks other threads had; posix_spawn goes straight
+    // to exec. A short-lived shell backgrounds notify-send and exits at once,
+    // so the wait below never depends on the notification daemon. The message
+    // is passed as $1, never parsed as shell code. LD_* stays out of the child
+    // so neither CloudRedirect nor SLSsteam is injected into it.
+    std::vector<char*> env;
+    for (char** entry = environ; entry && *entry; ++entry)
+        if (!std::string_view(*entry).starts_with("LD_")) env.push_back(*entry);
+    env.push_back(nullptr);
+    char shell[] = "/bin/sh", flag[] = "-c", name[] = "sh";
+    char script[] = "notify-send -t 5000 CloudRedirect \"$1\" >/dev/null 2>&1 &";
+    char* argv[] = {shell, flag, script, name, const_cast<char*>(message), nullptr};
+    pid_t child = -1;
+    if (posix_spawn(&child, shell, nullptr, nullptr, argv, env.data()) != 0) return;
+    int status;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
 }
 
 static void CleanPreload() {
-    const char* env = getenv("LD_PRELOAD");
+    // Edit the value in place: setenv/unsetenv can reallocate environ while
+    // Steam's other threads call getenv, which takes no lock. The loader skips
+    // empty entries in its ':'/' '-separated list, so overwriting our entry
+    // with ':' removes it for every child without moving any memory.
+    char* env = getenv("LD_PRELOAD");
     if (!env) return;
-    const std::string value(env);
-    std::string kept;
-    for (size_t start = 0; start < value.size();) {
-        const auto end = value.find_first_of(": ", start);
-        const auto part = value.substr(start, end == std::string::npos ? end : end - start);
-        const auto slash = part.rfind('/');
-        const auto name = part.substr(slash == std::string::npos ? 0 : slash + 1);
-        if (!part.empty() && name != "cloud_redirect.so") { if (!kept.empty()) kept += ':'; kept += part; }
-        if (end == std::string::npos) break;
+    constexpr std::string_view kLibrary = "cloud_redirect.so";
+    for (char* start = env; *start;) {
+        char* end = start + strcspn(start, ": ");
+        const char* name = start;
+        for (const char* p = start; p < end; ++p) if (*p == '/') name = p + 1;
+        if (std::string_view(name, static_cast<size_t>(end - name)) == kLibrary)
+            memset(start, ':', static_cast<size_t>(end - start));
+        if (!*end) break;
         start = end + 1;
     }
-    if (kept.empty()) unsetenv("LD_PRELOAD"); else setenv("LD_PRELOAD", kept.c_str(), 1);
 }
 
 static bool Rollback(bool processExiting = false) {
