@@ -142,6 +142,13 @@ protected:
     int64_t m_lastRefreshFailTime = 0;
     static constexpr int64_t REFRESH_BACKOFF_SECS = 30;
     std::atomic<uint64_t> m_lastApiCallTick{0};
+    // Shared rate-limit cooldown (steady-clock ms). One throttled response
+    // pauses every thread's next call, instead of each thread backing off
+    // alone while the others keep sending and keep the limit tripped.
+    std::atomic<uint64_t> m_cooldownUntilTick{0};
+    std::atomic<uint32_t> m_cooldownMs{0};
+    static constexpr uint32_t kMinCooldownMs = 1000;
+    static constexpr uint32_t kMaxCooldownMs = 30000;
     bool m_initialized = false;
     AuthFailureCallback m_authFailureCb;
 
@@ -150,7 +157,13 @@ protected:
 
     // Shared methods
 
+    // Waits out any shared cooldown, then keeps calls at least 100 ms apart.
     void ThrottleApiCall();
+    // Report each API response: a rate-limited one starts or extends the shared
+    // cooldown (1 s, doubling to 30 s while rejections continue); any other
+    // response resets the escalation.
+    void NoteRateLimited();
+    void NoteRequestSucceeded();
     bool LoadTokens();
     bool SaveTokens();
     bool TokenValid() const;

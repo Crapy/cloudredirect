@@ -512,6 +512,21 @@ if(TARGET Frida::Gum AND EXISTS "${CMAKE_SOURCE_DIR}/tests/stats_account_switch_
     add_test(NAME stats_account_switch_tests COMMAND stats_account_switch_tests)
 endif()
 
+if(UNIX AND EXISTS "${CMAKE_SOURCE_DIR}/tests/gdrive_provider_tests.cpp")
+    add_executable(gdrive_provider_tests
+        tests/gdrive_provider_tests.cpp
+        src/common/cloud_provider_base.cpp
+        src/providers/google_drive.cpp
+        src/common/json.cpp
+        src/platform/linux/http_util.cpp)
+    target_include_directories(gdrive_provider_tests PRIVATE src/common src/providers src/platform/linux)
+    target_compile_definitions(gdrive_provider_tests PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+    target_compile_options(gdrive_provider_tests PRIVATE -UNDEBUG)
+    target_link_libraries(gdrive_provider_tests PRIVATE pthread)
+    add_test(NAME gdrive_provider_tests COMMAND gdrive_provider_tests)
+    set_tests_properties(gdrive_provider_tests PROPERTIES TIMEOUT 60)
+endif()
+
 if(UNIX AND EXISTS "${CMAKE_SOURCE_DIR}/tests/linux64_account_context_tests.cpp")
     add_executable(linux64_account_context_tests
         tests/linux64_account_context_tests.cpp

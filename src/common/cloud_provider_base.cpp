@@ -51,15 +51,57 @@ bool CloudProviderBase::ParsePath(const std::string& path,
 
 // ── ThrottleApiCall ────────────────────────────────────────────────────────
 
+static uint64_t SteadyNowMs() {
+    using namespace std::chrono;
+    return (uint64_t)duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+void CloudProviderBase::NoteRateLimited() {
+    const uint64_t now = SteadyNowMs();
+    // Rejections of requests sent before the current pause began are the same
+    // event, not a new one: only escalate once the previous pause has ended.
+    uint32_t pause = m_cooldownMs.load(std::memory_order_acquire);
+    if (now >= m_cooldownUntilTick.load(std::memory_order_acquire)) {
+        uint32_t next;
+        do {
+            next = pause ? (std::min)(pause * 2, kMaxCooldownMs) : kMinCooldownMs;
+        } while (!m_cooldownMs.compare_exchange_weak(pause, next,
+                     std::memory_order_acq_rel, std::memory_order_acquire));
+        if (next != pause)
+            LOG("%s Rate limited: pausing all requests for %u ms", LogTag(), next);
+        pause = next;
+    }
+    if (!pause) pause = kMinCooldownMs;
+    const uint64_t until = now + pause;
+    uint64_t current = m_cooldownUntilTick.load(std::memory_order_acquire);
+    while (current < until &&
+           !m_cooldownUntilTick.compare_exchange_weak(current, until,
+               std::memory_order_acq_rel, std::memory_order_acquire)) {}
+}
+
+void CloudProviderBase::NoteRequestSucceeded() {
+    m_cooldownMs.store(0, std::memory_order_release);
+}
+
 void CloudProviderBase::ThrottleApiCall() {
     using namespace std::chrono;
+    // Wait out a shared rate-limit pause first (not at shutdown: exit must not
+    // wait up to 30 s; requests then fail fast instead).
+    for (;;) {
+        if (CloudProviderStop::Requested()) break;
+        const uint64_t until = m_cooldownUntilTick.load(std::memory_order_acquire);
+        const uint64_t now = SteadyNowMs();
+        if (now >= until) break;
+        std::this_thread::sleep_for(milliseconds((std::min)(until - now, (uint64_t)250)));
+    }
     uint64_t desired, last;
     do {
         last = m_lastApiCallTick.load(std::memory_order_acquire);
         uint64_t now = (uint64_t)duration_cast<milliseconds>(
             steady_clock::now().time_since_epoch()).count();
-        // 60ms min spacing (~16 req/s); headroom over Google's ~10 req/s soft limit.
-        desired = (last != 0 && now < last + 60) ? last + 60 : now;
+        // 100 ms min spacing (10 req/s), at Google's ~10 req/s soft limit;
+        // 60 ms (~16 req/s) kept the account rate limited during large syncs.
+        desired = (last != 0 && now < last + 100) ? last + 100 : now;
     } while (!m_lastApiCallTick.compare_exchange_weak(last, desired,
                 std::memory_order_acq_rel, std::memory_order_acquire));
     uint64_t now = (uint64_t)duration_cast<milliseconds>(
@@ -268,9 +310,14 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
         }
         bool rateLimited = IsRateLimited(lastResp.status, lastResp.body);
         bool timedOut = (lastResp.status == 0);
-        if (!rateLimited && !timedOut) return lastResp;
-        if (rateLimited)
+        if (!rateLimited && !timedOut) {
+            NoteRequestSucceeded();
+            return lastResp;
+        }
+        if (rateLimited) {
             g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
+            NoteRateLimited();
+        }
         LOG("%s %s (%s attempt %d, HTTP %d), retrying",
             LogTag(), rateLimited ? "Rate limited" : "Timeout",
             method, attempt + 1, lastResp.status);
