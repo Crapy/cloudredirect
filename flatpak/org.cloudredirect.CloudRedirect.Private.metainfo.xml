@@ -38,6 +38,14 @@
   <content_rating type="oars-1.1" />
   
   <releases>
+    <release version="2.6.7" date="2026-12-04">
+      <description>
+        <p>Save snapshots: every synced save is kept on this device, and the new
+        Snapshots tab restores an earlier one. Failed uploads are retried, cut-off
+        uploads finish on the next launch, and Google Drive no longer creates
+        duplicate folders under rate limiting.</p>
+      </description>
+    </release>
     <release version="2.6.6" date="2026-09-29" />
     <release version="2.6.5" date="2026-08-18" />
     <release version="2.6.4" date="2026-08-06" />
