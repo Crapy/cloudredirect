@@ -198,6 +198,13 @@ struct PendingCloudPush {
     }
 };
 
+void RequeueAccountPush(uint32_t accountId, const std::unordered_set<uint32_t>& resetApps) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (accountId == 0 || g_diskAccountId != accountId) return;  // account switched
+    g_accountBlobDirty = true;
+    g_resetApps.insert(resetApps.begin(), resetApps.end());
+}
+
 void DrainCloudPushes() {
     auto& workers = PushWorkers();
     std::unique_lock<std::mutex> lock(workers.mutex);

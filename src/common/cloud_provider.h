@@ -2,8 +2,22 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <memory>
+
+// Process-wide stop for provider retry loops, requested when Steam exits.
+// After it, a failed request is not retried and no backoff sleep runs, so
+// shutdown waits for at most the HTTP call already in flight instead of a
+// full rate-limit backoff (up to about 20 s per request).
+namespace CloudProviderStop {
+inline std::atomic<bool>& Flag() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+inline void Request() { Flag().store(true, std::memory_order_release); }
+inline bool Requested() { return Flag().load(std::memory_order_acquire); }
+}
 
 // Cloud storage provider interface.
 // Paths are relative with forward slashes: "{accountId}/{appId}/blobs/{filename}"

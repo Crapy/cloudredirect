@@ -541,6 +541,33 @@ void seedStopsBetweenCloudRequests(const std::filesystem::path& root) {
     StatsStore::SetCloudProvider({}, {});
     StatsStore::ResetForTesting();   // also clears the stop for later tests
 }
+
+// A push that could not read the live blob uploads nothing and requeues its
+// changes: the next flush must push again, with the reset markers restored,
+// but never for an account the store has since switched away from.
+void failedPushIsRequeued(const std::filesystem::path& root) {
+    setup(root, 95);
+    std::mutex mutex;
+    std::vector<Push> pushes;
+    StatsStore::SetCloudProvider({}, [&](uint32_t id, const Blob& apps, const Resets& resets) {
+        std::lock_guard<std::mutex> lock(mutex);
+        pushes.push_back({id, apps, resets});
+    });
+    StatsStore::FlushAll();
+    StatsStore::DrainCloudPushes();
+    const size_t baseline = pushes.size();
+    StatsStore::RequeueAccountPush(96, {7});   // another account: ignored
+    StatsStore::FlushAll();
+    StatsStore::DrainCloudPushes();
+    assert(pushes.size() == baseline);
+    StatsStore::RequeueAccountPush(95, {7});
+    StatsStore::FlushAll();
+    StatsStore::DrainCloudPushes();
+    assert(pushes.size() == baseline + 1);
+    assert(pushes.back().accountId == 95);
+    assert(pushes.back().resets.count(7) == 1);
+    StatsStore::SetCloudProvider({}, {});
+}
 }
 
 int main() {
@@ -560,6 +587,7 @@ int main() {
     seedPublishesMigrationRepair(root / "migration-platforms", true);
     nativeSchemaTypeEncodings(root / "schema-types");
     seedStopsBetweenCloudRequests(root / "seed-stop");
+    failedPushIsRequeued(root / "push-requeue");
     StatsStore::DrainCloudPushes();
     StatsStore::ResetForTesting();
     std::filesystem::remove_all(root);

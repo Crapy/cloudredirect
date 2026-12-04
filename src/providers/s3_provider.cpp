@@ -187,6 +187,7 @@ HttpUtil::HttpResp S3Provider::SignedRequest(
 
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         if (attempt > 0) {
+            if (CloudProviderStop::Requested()) break;   // shutting down: no backoff
             int baseMs = 1000 * (1 << (attempt - 1));
             int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
             std::this_thread::sleep_for(std::chrono::milliseconds(baseMs + jitter));

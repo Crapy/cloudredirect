@@ -192,6 +192,10 @@ void FlushAll();
 // Wait for every queued/detached cloud snapshot callback, including workers
 // still waiting for serialization. Call after the final FlushAll at shutdown.
 void DrainCloudPushes();
+// A cloud push could not read the live blob, so it uploaded nothing. Mark the
+// account blob dirty again (and restore its reset markers) so the next push
+// carries these changes. Ignored if the account has switched since.
+void RequeueAccountPush(uint32_t accountId, const std::unordered_set<uint32_t>& resetApps);
 
 // Merge two app-stats JSONs (monotonic playtime, union achievements).
 std::string MergeAppStatsJson(const std::string& base, const std::string& incoming);

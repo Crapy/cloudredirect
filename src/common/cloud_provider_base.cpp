@@ -239,6 +239,11 @@ HttpResp CloudProviderBase::ApiRequest(const char* method, const std::string& pa
     HttpResp lastResp;
     for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
         if (attempt > 0) {
+            if (CloudProviderStop::Requested()) {
+                LOG("%s Shutting down; not retrying %s %s (HTTP %d)",
+                    LogTag(), method, path.c_str(), lastResp.status);
+                return lastResp;
+            }
             int baseMs = 1000 * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
             int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
             int delayMs = baseMs + jitter;

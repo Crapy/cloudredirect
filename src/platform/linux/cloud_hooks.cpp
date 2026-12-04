@@ -343,9 +343,17 @@ static void EnsureInitialized() {
 
                 Json::Value root = Json::Object();
                 std::vector<uint8_t> cur;
-                if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
-                        accountId, CloudIntercept::kAccountScopeAppId, "stats.json",
-                        nullptr, cur) && !cur.empty()) {
+                const auto fetch = CloudStorage::FetchCloudMetadataStatus(
+                    accountId, CloudIntercept::kAccountScopeAppId, "stats.json", cur);
+                if (fetch == CloudStorage::MetadataFetch::Error) {
+                    // A failed read (rate limited, offline, shutting down) is not an
+                    // empty blob: merging into {} and uploading would drop other
+                    // devices' entries. Keep these changes for the next push.
+                    LOG("[Stats] Account blob read failed; keeping changes for the next push");
+                    StatsStore::RequeueAccountPush(accountId, resetApps);
+                    return;
+                }
+                if (fetch == CloudStorage::MetadataFetch::Ok && !cur.empty()) {
                     Json::Value parsed = Json::Parse(
                         std::string(reinterpret_cast<const char*>(cur.data()), cur.size()));
                     if (parsed.type == Json::Type::Object) root = std::move(parsed);
@@ -880,8 +888,10 @@ void CloudHooks::BeginShutdown() {
     g_enabled.store(false, std::memory_order_release);
     g_shuttingDown.store(true, std::memory_order_release);
     // Stop the stats seed between per-app cloud requests, so the joins below
-    // wait for at most one request rather than the rest of the app list.
+    // wait for at most one request rather than the rest of the app list, and
+    // stop provider retries so that request skips any rate-limit backoff.
     StatsStore::RequestStop();
+    CloudProviderStop::Request();
     GamesPlayedHook::Remove();
     if (g_statsSyncEnabled.load(std::memory_order_relaxed)) {
         LivePlaytime::DrainOnNetThread();
