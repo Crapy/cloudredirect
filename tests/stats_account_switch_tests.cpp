@@ -517,6 +517,30 @@ void nativeSchemaTypeEncodings(const std::filesystem::path& root) {
         assert(stat.value == expected);
     }
 }
+
+// Shutdown joins the seed thread, so a stop must end the per-app legacy pulls
+// after the request in flight, not after the whole app list.
+void seedStopsBetweenCloudRequests(const std::filesystem::path& root) {
+    setup(root, 93);
+    std::atomic<int> legacyPulls{0}, playtimePulls{0}, pushes{0};
+    StatsStore::SetCloudProvider(
+        [](uint32_t, Blob&) { return true; },
+        [&](uint32_t, const Blob&, const Resets&) { ++pushes; },
+        [&](uint32_t, uint32_t) {
+            ++legacyPulls;
+            StatsStore::RequestStop();   // shutdown arrives during the first pull
+            return std::string();
+        },
+        [&](uint32_t, uint32_t) { ++playtimePulls; return std::string(); });
+    StatsStore::SeedApps({501, 502, 503, 504, 505});
+    StatsStore::DrainCloudPushes();
+    assert(legacyPulls.load() == 1);
+    assert(playtimePulls.load() == 0);
+    assert(pushes.load() == 0);
+    assert(!StatsStore::WaitForSeed(0));
+    StatsStore::SetCloudProvider({}, {});
+    StatsStore::ResetForTesting();   // also clears the stop for later tests
+}
 }
 
 int main() {
@@ -535,6 +559,7 @@ int main() {
     seedPublishesMigrationRepair(root / "migration-repair");
     seedPublishesMigrationRepair(root / "migration-platforms", true);
     nativeSchemaTypeEncodings(root / "schema-types");
+    seedStopsBetweenCloudRequests(root / "seed-stop");
     StatsStore::DrainCloudPushes();
     StatsStore::ResetForTesting();
     std::filesystem::remove_all(root);

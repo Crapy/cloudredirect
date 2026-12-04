@@ -125,6 +125,10 @@ void SeedApps(const std::vector<uint32_t>& appIds);
 // finished, false on timeout. Safe to call from any thread.
 bool WaitForSeed(uint32_t timeoutMs);
 
+// Shutdown: stop an in-progress SeedApps between per-app cloud requests, so
+// joining the seed thread waits for at most one request. Not reversible.
+void RequestStop();
+
 // Retry native imports for namespace apps with an on-disk schema that the
 // boot-time sweep skipped (accountId not yet known). Flags dirty, no push.
 void RetryNativeImportsAfterLogin();

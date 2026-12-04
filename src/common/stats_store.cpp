@@ -71,7 +71,18 @@ static uint64_t AccountGeneration() {
     return g_accountGeneration;
 }
 
+// Set once CloudRedirect shuts down. Seeding and legacy migration make one
+// cloud request per app; they stop between requests instead of holding
+// Steam's exit (which joins the seed thread) through every remaining app.
+static std::atomic<bool> g_stopRequested{false};
+
+void RequestStop() { g_stopRequested.store(true, std::memory_order_release); }
+
+static bool StopRequested() { return g_stopRequested.load(std::memory_order_acquire); }
+
+// Checked before each per-app network request of the background seed.
 static bool AccountGenerationMatches(uint64_t expected) {
+    if (StopRequested()) return false;
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_diskAccountId != 0 && g_accountGeneration == expected;
 }
@@ -810,6 +821,7 @@ void ResetForTesting() {
     g_diskAccountId = 0;
     ++g_accountGeneration;
     g_seedDone.store(false, std::memory_order_release);
+    g_stopRequested.store(false, std::memory_order_release);
 }
 
 // Import native UserGameStats + schema blobs. Caller holds g_mutex.
@@ -2162,7 +2174,7 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
     // Wait for g_diskAccountId so disk I/O is account-scoped (bg thread, safe to block).
     if (GetDiskAccountId() == 0) {
         uint32_t acct = 0;
-        for (int i = 0; i < 60; ++i) {
+        for (int i = 0; i < 60 && !StopRequested(); ++i) {
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
                 if (g_accountIdProvider) acct = g_accountIdProvider();
@@ -2183,6 +2195,8 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
     // Observe the highest remote reconciliation revision before producing any
     // local correction. GetOrCreateLocked hydrates this cache for each app.
     RefreshCloudBlobCache(generation);
+    // Shutting down: the next session seeds again; don't start per-app work.
+    if (StopRequested()) return;
     // Reconcile playtime from localconfig.vdf for the CURRENT account only.
     // Deferred from Init (where accountId is unknown) to here (post-login).
     {
@@ -2212,6 +2226,9 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
                 ExportNativeStats(appId, it->second);
         }
     }
+    // An interrupted seed is incomplete; StatsHandlers::Shutdown flushes and
+    // pushes what is dirty, so don't queue an extra push here.
+    if (StopRequested()) return;
     // SeedApps also materializes imported native stats; flush the account blob
     // once so newly-seeded local stats reach the cloud.
     PushAccountBlobIfDirty(generation);

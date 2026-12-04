@@ -879,6 +879,9 @@ extern "C" bool hook_IsCloudEnabledForApp(void* pThis, unsigned int appId)
 void CloudHooks::BeginShutdown() {
     g_enabled.store(false, std::memory_order_release);
     g_shuttingDown.store(true, std::memory_order_release);
+    // Stop the stats seed between per-app cloud requests, so the joins below
+    // wait for at most one request rather than the rest of the app list.
+    StatsStore::RequestStop();
     GamesPlayedHook::Remove();
     if (g_statsSyncEnabled.load(std::memory_order_relaxed)) {
         LivePlaytime::DrainOnNetThread();
@@ -887,8 +890,9 @@ void CloudHooks::BeginShutdown() {
     while (g_hookRefCount.load(std::memory_order_acquire) > 0)
         usleep(10000);
 
-    // Network operations have transport timeouts. Never detach a worker that
-    // can still access library state while that state is being destroyed.
+    // Network operations have transport timeouts and the seed stops between
+    // requests. Never detach a worker that can still access library state
+    // while that state is being destroyed.
     if (g_cloudPollerThread.joinable()) g_cloudPollerThread.join();
     if (g_seedThread.joinable()) g_seedThread.join();
     if (g_initialized.load() && g_statsSyncEnabled.load()) StatsHandlers::Shutdown();
