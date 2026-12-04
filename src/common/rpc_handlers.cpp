@@ -32,6 +32,7 @@
 #include <fstream>
 #include <future>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <thread>
 
@@ -41,6 +42,10 @@ extern "C" void CR_SetCrashContext(const char* hook, const char* method, uint32_
 #endif
 
 namespace CloudIntercept {
+
+// Defined with the publish helpers before HandleCompleteBatch.
+void MaybeStartCatchUpPublish(uint32_t accountId, uint32_t appId,
+                              uint64_t localCN, uint64_t cloudCN);
 
 // per-app upload batch tracking -- state lives in batch_tracker.cpp
 
@@ -683,6 +688,17 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             LOG("[NS-CL] GetAppFileChangelist app=%u: cloud state fetch failed (status=%d), using local",
                 appId, static_cast<int>(stateResult.status));
         }
+    }
+
+    // A local commit whose state publish was cut off (Steam exited first) leaves
+    // the cloud CN behind ours; publish it now rather than at the game's next
+    // upload. Only on a definite cloud state: never on a failed fetch, and not on
+    // NotFound (e.g. a newly selected provider without our blobs). The earlier
+    // publish barrier was awaited above, and the merge keeps cloud entries.
+    if (haveFetchedState) {
+        const uint64_t localCnNow = LocalStorage::GetChangeNumber(accountId, appId);
+        if (localCnNow > cloudCN)
+            MaybeStartCatchUpPublish(accountId, appId, localCnNow, cloudCN);
     }
 
     // Inject quota (cached PICS values or fallback).
@@ -1858,6 +1874,226 @@ static std::vector<std::string> ApplyNativeOverQuotaEviction(
     return evicted;
 }
 
+namespace {
+// One publish of this device's committed local state onto the current cloud
+// state at publishCN: a just-completed upload batch, or a catch-up for an
+// earlier publish that was cut off (no batch files; cloud build ID kept).
+struct PublishJob {
+    uint32_t accountId = 0;
+    uint32_t appId = 0;
+    uint64_t publishCN = 0;
+    std::optional<uint64_t> buildId;   // nullopt: keep the cloud state's build ID
+    std::shared_ptr<std::unordered_map<std::string, CloudIntercept::UploadFileMeta>> uploadMeta =
+        std::make_shared<std::unordered_map<std::string, CloudIntercept::UploadFileMeta>>();
+    std::shared_ptr<std::unordered_map<std::string, uint32_t>> filePlatforms =
+        std::make_shared<std::unordered_map<std::string, uint32_t>>();
+    std::shared_ptr<std::vector<std::string>> uploads = std::make_shared<std::vector<std::string>>();
+    std::shared_ptr<std::vector<std::string>> deletes = std::make_shared<std::vector<std::string>>();
+};
+
+// Runs on a background thread. Returns true once the cloud holds publishCN.
+bool RunPublish(const PublishJob& job) {
+    const uint32_t accountId = job.accountId;
+    const uint32_t appId = job.appId;
+    const uint64_t publishCN = job.publishCN;
+    bool publishSucceeded = false;
+    constexpr int kMaxAttempts = 4;
+    constexpr int kBaseDelayMs = 2000;
+    for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+        if (attempt > 1) {
+            if (CloudStorage::IsShuttingDown()) {
+                LOG("[NS] CompleteBatch(pub) app %u: shutdown detected, aborting publish retries",
+                    appId);
+                break;
+            }
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(kBaseDelayMs * (attempt - 1)));
+        }
+        auto syncMtx = CloudStorage::AcquireAppSyncMutex(accountId, appId);
+        std::lock_guard<std::mutex> lock(*syncMtx);
+        auto result = CloudStorage::FetchCloudState(accountId, appId);
+        // NotFound = new app (no cloud state yet); proceed with empty base.
+        if (result.status != CloudStorage::StateFetchStatus::Ok &&
+            result.status != CloudStorage::StateFetchStatus::NotFound) {
+            LOG("[NS] CompleteBatch(pub): publish %d/%d skipped for app %u: cloud fetch failed",
+                attempt, kMaxAttempts, appId);
+            continue;
+        }
+        CloudStorage::CloudAppState publishState = std::move(result.state);
+        if (result.status == CloudStorage::StateFetchStatus::NotFound) {
+            // Fresh app: start from an empty, CN-0 base; uploads layer on below.
+            publishState = CloudStorage::CloudAppState{};
+            LOG("[NS] CompleteBatch(pub) app %u: no cloud state yet (NotFound); "
+                "publishing initial state for batch CN %llu",
+                appId, (unsigned long long)publishCN);
+        }
+        if (publishState.cn >= publishCN) {
+            LOG("[NS] CompleteBatch(pub): publish aborted for app %u: cloud CN %llu >= batch CN %llu",
+                appId, publishState.cn, publishCN);
+            publishSucceeded = true;
+            break;
+        }
+
+        // Apply the batch as a delta; rebuilding from local cache truncates
+        // thin manifests.
+        uint64_t localCN = LocalStorage::GetChangeNumber(accountId, appId);
+
+        CloudIntercept::BatchMergeInputs mergeIn;
+        mergeIn.cloudCn = publishState.cn;
+        mergeIn.localCn = localCN;
+        if (publishState.cn < localCN) {
+            for (const auto& [name, me] : CloudStorage::LoadLocalManifest(accountId, appId)) {
+                CloudIntercept::BatchFileMeta bm;
+                bm.sha = me.sha;
+                bm.timestamp = me.timestamp;
+                bm.size = me.size;
+                mergeIn.localManifest[name] = std::move(bm);
+            }
+        }
+        mergeIn.deletes = *job.deletes;
+        mergeIn.filePlatforms = *job.filePlatforms;
+        for (const auto& filename : *job.uploads) {
+            if (IsReservedBlobFilename(filename)) continue;
+            CloudIntercept::BatchFileMeta bm;
+            auto metaIt = job.uploadMeta->find(filename);
+            if (metaIt != job.uploadMeta->end()) {
+                bm.sha = metaIt->second.sha;
+                bm.timestamp = metaIt->second.timestamp;
+                bm.size = metaIt->second.size;
+            } else {
+                auto entry = LocalStorage::GetFileEntry(accountId, appId, filename);
+                if (!entry.has_value()) continue;
+                bm.sha = entry->sha;
+                bm.timestamp = entry->timestamp;
+                bm.size = entry->rawSize;
+            }
+            mergeIn.uploads.push_back(filename);
+            mergeIn.uploadMeta[filename] = std::move(bm);
+        }
+
+        size_t cloudBefore = publishState.files.size();
+        publishState.files = CloudIntercept::MergeBatchIntoPublishState(
+            std::move(publishState.files), mergeIn);
+        LOG("[NS] CompleteBatch(pub) app %u: merged batch delta onto cloud state "
+            "(cloud CN %llu, local CN %llu; %zu cloud file(s) in, %zu published)",
+            appId, (unsigned long long)publishState.cn,
+            (unsigned long long)localCN, cloudBefore, publishState.files.size());
+
+        // Capture PICS quota into cloud state for cross-machine propagation.
+        {
+            uint64_t q = 0; uint32_t f = 0;
+            if (publishState.quota.maxNumFiles == 0 &&
+                SteamKvInjector::ReadAppQuota(appId, q, f) && f > 0 && q > 0 &&
+                f != kFallbackMaxFiles) {
+                publishState.quota.quotaBytes = q;
+                publishState.quota.maxNumFiles = f;
+                publishState.quota.fetchedAtUnix = static_cast<uint64_t>(time(nullptr));
+                publishState.quota.lastSeenBuildId = publishState.appBuildId;
+                LOG("[NS] CompleteBatch(pub) app=%u: captured PICS quota=%llu files=%u",
+                    appId, (unsigned long long)q, f);
+            }
+        }
+
+        // Native over-quota eviction before publishing.
+        uint64_t evictBytes = publishState.quota.quotaBytes;
+        uint32_t evictFiles = publishState.quota.maxNumFiles;
+        {
+            uint64_t liveBytes = 0; uint32_t liveFiles = 0;
+            if (SteamKvInjector::ReadAppQuota(appId, liveBytes, liveFiles) &&
+                liveFiles > 0) {
+                evictBytes = liveBytes;
+                evictFiles = liveFiles;
+            }
+        }
+        auto evicted = ApplyNativeOverQuotaEviction(accountId, appId,
+                                                    publishState.files,
+                                                    evictBytes, evictFiles);
+        if (!evicted.empty())
+            LOG("[NS] CompleteBatch(pub) app=%u: evicting %zu over-quota file(s)",
+                appId, evicted.size());
+
+        publishState.cn = publishCN;
+        if (job.buildId) publishState.appBuildId = *job.buildId;
+        if (CloudStorage::PublishCloudState(accountId, appId, publishState,
+                                            /*lockOnly=*/false)) {
+            LOG("[NS] CompleteBatch(pub): publish %d/%d succeeded for app %u at CN=%llu",
+                attempt, kMaxAttempts, appId, (unsigned long long)publishCN);
+            if (!evicted.empty()) {
+                auto m = CloudStorage::LoadLocalManifest(accountId, appId);
+                for (const auto& name : evicted) {
+                    m.erase(name);
+                    CloudStorage::DeleteBlobStaged(accountId, appId, name);
+                }
+                CloudStorage::SaveManifestLocal(accountId, appId, m);
+            }
+            publishSucceeded = true;
+            PendingOpsJournal::RecordUploadBatchEnd(accountId, appId);
+            break;
+        }
+        LOG("[NS] CompleteBatch(pub): publish %d/%d failed for app %u",
+            attempt, kMaxAttempts, appId);
+    }
+
+    if (!publishSucceeded) {
+        // Nothing reached the cloud: downgrade to UploadPending, not clear.
+        // RecordUploadBatchEnd here would drop the marker and let stale cloud
+        // state overwrite unpublished saves.
+        PendingOpsJournal::RecordUploadBatchInterrupted(accountId, appId);
+        LOG("[NS] CompleteBatch(pub): all publish attempts exhausted for app %u "
+            "-- upload left pending", appId);
+    }
+    return publishSucceeded;
+}
+
+// Detached publish behind a pending-publish barrier, so the next BeginBatch,
+// changelist and session release wait for it.
+void StartPublish(PublishJob job) {
+    std::promise<void> publishPromise;
+    CloudStorage::SetPendingPublish(job.accountId, job.appId,
+                                    publishPromise.get_future().share());
+    std::thread([job = std::move(job), publishPromise = std::move(publishPromise)]() mutable {
+        CloudStorage::InflightSyncScope pubGuard;
+        if (!pubGuard.entered) {
+            publishPromise.set_value();
+            return;
+        }
+        const bool publishSucceeded = RunPublish(job);
+        // Resolve the barrier BEFORE GC — session release must not wait on housekeeping.
+        publishPromise.set_value();
+        // GC is best-effort housekeeping; runs after the barrier is released.
+        if (publishSucceeded)
+            CloudStorage::GarbageCollectBlobs(job.accountId, job.appId);
+    }).detach();
+}
+
+// Apps with a catch-up started this session (at most one try per session, so a
+// cloud that keeps refusing the publish is not retried on every changelist).
+std::mutex& g_catchUpMtx = *new std::mutex();
+std::unordered_set<uint64_t>& g_catchUpStarted = *new std::unordered_set<uint64_t>();
+} // namespace
+
+// Called from GetAppFileChangelist once any earlier publish for the app has
+// settled. A local CN ahead of the cloud CN means a commit whose blobs reached
+// the cloud but whose state publish was cut off (e.g. Steam exited first);
+// publish it now instead of waiting for the game's next upload.
+void MaybeStartCatchUpPublish(uint32_t accountId, uint32_t appId,
+                              uint64_t localCN, uint64_t cloudCN) {
+    if (accountId == 0 || localCN <= cloudCN) return;
+    const uint64_t key = (static_cast<uint64_t>(accountId) << 32) | appId;
+    {
+        std::lock_guard<std::mutex> lk(g_catchUpMtx);
+        if (!g_catchUpStarted.insert(key).second) return;
+    }
+    LOG("[NS] CatchUp app=%u: cloud CN %llu is behind local CN %llu (an earlier "
+        "publish was cut off); publishing local state now",
+        appId, (unsigned long long)cloudCN, (unsigned long long)localCN);
+    PublishJob job;
+    job.accountId = accountId;
+    job.appId = appId;
+    job.publishCN = localCN;
+    StartPublish(std::move(job));
+}
+
 // CompleteAppUploadBatchBlocking
 RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqBody) {
     auto completeInfo = CloudRpcUtils::ParseCompleteBatchRequest(reqBody);
@@ -1871,9 +2107,12 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
     };
 
     // Increment CN once per batch; cloud publish detached.
+    // Every exit below that leaves the files off the cloud answers with a
+    // failure: an empty body with the default EResult OK tells Steam the sync
+    // succeeded, so it would not upload those files again.
     uint32_t accountId = 0;
     if (!RequireAccountId("CompleteAppUploadBatchBlocking", appId, accountId)) {
-        return PB::Writer();
+        return RpcResult(PB::Writer(), kEResultFail);
     }
 
     UploadBatchState batch = BatchTracker_Get(accountId, appId, completeInfo.batchId);
@@ -1882,7 +2121,7 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
             appId, (unsigned long long)completeInfo.batchId);
         PendingOpsJournal::RecordUploadBatchInterrupted(accountId, appId);
         ClearBatchCanonicalTokens(accountId, appId);
-        return PB::Writer();
+        return RpcResult(PB::Writer(), kEResultFail);
     }
     if (completeInfo.hasResult && completeInfo.result != 1) {
         LOG("[NS] CompleteBatch app=%u batch=%llu FAILED: Steam reported result=%u (expected 1=OK)",
@@ -1954,9 +2193,10 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
     CloudStorage::InflightSyncScope guard;
     if (!guard.entered) {
         LOG("[NS] CompleteBatch app=%u: inflight-sync scope refused entry (shutting down?)", appId);
+        PendingOpsJournal::RecordUploadBatchInterrupted(accountId, appId);
         BatchTracker_Clear(accountId, appId, batch.batchId);
         ClearBatchCanonicalTokens(accountId, appId);
-        return PB::Writer();
+        return RpcResult(PB::Writer(), kEResultFail);
     }
 
     // Promote on background thread, PumpUntil it finishes (mirrors native YldUploadFiles).
@@ -1983,12 +2223,12 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
     LOG("[NS] CompleteBatch app=%u: promote done in %lldms (ok=%d)",
         appId, (long long)promoteMs, *promoteOk ? 1 : 0);
     if (!*promoteOk) {
-        LOG("[NS] CompleteBatch app=%u: staged promotion failed; "
-            "leaving CN unchanged (Steam re-uploads next sync)", appId);
+        LOG("[NS] CompleteBatch app=%u: staged promotion failed; leaving CN unchanged "
+            "and reporting failure so Steam keeps the files pending and re-uploads", appId);
         PendingOpsJournal::RecordUploadBatchInterrupted(accountId, appId);
         BatchTracker_Clear(accountId, appId, batch.batchId);
         ClearBatchCanonicalTokens(accountId, appId);
-        return PB::Writer();
+        return RpcResult(PB::Writer(), kEResultFail);
     }
 
     // Advance the local CN/manifest now that the blobs are durable.
@@ -2024,178 +2264,20 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
     }
 
     // Deferred to background thread: cloud state publish.
-    // Captures batch metadata by value; the background thread owns it.
-    auto uploadMetaCopy = std::make_shared<
+    // The job owns copies of the batch metadata; RunPublish holds the logic
+    // shared with the catch-up publish (MaybeStartCatchUpPublish).
+    PublishJob job;
+    job.accountId = accountId;
+    job.appId = appId;
+    job.publishCN = publishCN;
+    job.buildId = publishBuildId;
+    job.uploadMeta = std::make_shared<
         std::unordered_map<std::string, CloudIntercept::UploadFileMeta>>(uploadMeta);
-    auto filePlatformsCopy = std::make_shared<
+    job.filePlatforms = std::make_shared<
         std::unordered_map<std::string, uint32_t>>(filePlatforms);
-    auto uploadsCopy = uploads;
-    auto deletesCopy = deletes;
-
-    std::promise<void> publishPromise;
-    CloudStorage::SetPendingPublish(accountId, appId, publishPromise.get_future().share());
-
-    std::thread([accountId, appId, publishCN, publishBuildId,
-                 uploadMetaCopy, filePlatformsCopy, uploadsCopy, deletesCopy,
-                 publishPromise = std::move(publishPromise)]() mutable {
-        CloudStorage::InflightSyncScope pubGuard;
-        if (!pubGuard.entered) {
-            publishPromise.set_value();
-            return;
-        }
-
-        bool publishSucceeded = false;
-        constexpr int kMaxAttempts = 4;
-        constexpr int kBaseDelayMs = 2000;
-        for (int attempt = 1; attempt <= kMaxAttempts; ++attempt) {
-            if (attempt > 1) {
-                if (CloudStorage::IsShuttingDown()) {
-                    LOG("[NS] CompleteBatch(pub) app %u: shutdown detected, aborting publish retries",
-                        appId);
-                    break;
-                }
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(kBaseDelayMs * (attempt - 1)));
-            }
-            auto syncMtx = CloudStorage::AcquireAppSyncMutex(accountId, appId);
-            std::lock_guard<std::mutex> lock(*syncMtx);
-            auto result = CloudStorage::FetchCloudState(accountId, appId);
-            // NotFound = new app (no cloud state yet); proceed with empty base.
-            if (result.status != CloudStorage::StateFetchStatus::Ok &&
-                result.status != CloudStorage::StateFetchStatus::NotFound) {
-                LOG("[NS] CompleteBatch(pub): publish %d/%d skipped for app %u: cloud fetch failed",
-                    attempt, kMaxAttempts, appId);
-                continue;
-            }
-            CloudStorage::CloudAppState publishState = std::move(result.state);
-            if (result.status == CloudStorage::StateFetchStatus::NotFound) {
-                // Fresh app: start from an empty, CN-0 base; uploads layer on below.
-                publishState = CloudStorage::CloudAppState{};
-                LOG("[NS] CompleteBatch(pub) app %u: no cloud state yet (NotFound); "
-                    "publishing initial state for batch CN %llu",
-                    appId, (unsigned long long)publishCN);
-            }
-            if (publishState.cn >= publishCN) {
-                LOG("[NS] CompleteBatch(pub): publish aborted for app %u: cloud CN %llu >= batch CN %llu",
-                    appId, publishState.cn, publishCN);
-                publishSucceeded = true;
-                break;
-            }
-
-            // Apply the batch as a delta; rebuilding from local cache truncates
-            // thin manifests.
-            uint64_t localCN = LocalStorage::GetChangeNumber(accountId, appId);
-
-            CloudIntercept::BatchMergeInputs mergeIn;
-            mergeIn.cloudCn = publishState.cn;
-            mergeIn.localCn = localCN;
-            if (publishState.cn < localCN) {
-                for (const auto& [name, me] : CloudStorage::LoadLocalManifest(accountId, appId)) {
-                    CloudIntercept::BatchFileMeta bm;
-                    bm.sha = me.sha;
-                    bm.timestamp = me.timestamp;
-                    bm.size = me.size;
-                    mergeIn.localManifest[name] = std::move(bm);
-                }
-            }
-            mergeIn.deletes = *deletesCopy;
-            mergeIn.filePlatforms = *filePlatformsCopy;
-            for (const auto& filename : *uploadsCopy) {
-                if (IsReservedBlobFilename(filename)) continue;
-                CloudIntercept::BatchFileMeta bm;
-                auto metaIt = uploadMetaCopy->find(filename);
-                if (metaIt != uploadMetaCopy->end()) {
-                    bm.sha = metaIt->second.sha;
-                    bm.timestamp = metaIt->second.timestamp;
-                    bm.size = metaIt->second.size;
-                } else {
-                    auto entry = LocalStorage::GetFileEntry(accountId, appId, filename);
-                    if (!entry.has_value()) continue;
-                    bm.sha = entry->sha;
-                    bm.timestamp = entry->timestamp;
-                    bm.size = entry->rawSize;
-                }
-                mergeIn.uploads.push_back(filename);
-                mergeIn.uploadMeta[filename] = std::move(bm);
-            }
-
-            size_t cloudBefore = publishState.files.size();
-            publishState.files = CloudIntercept::MergeBatchIntoPublishState(
-                std::move(publishState.files), mergeIn);
-            LOG("[NS] CompleteBatch(pub) app %u: merged batch delta onto cloud state "
-                "(cloud CN %llu, local CN %llu; %zu cloud file(s) in, %zu published)",
-                appId, (unsigned long long)publishState.cn,
-                (unsigned long long)localCN, cloudBefore, publishState.files.size());
-
-            // Capture PICS quota into cloud state for cross-machine propagation.
-            {
-                uint64_t q = 0; uint32_t f = 0;
-                if (publishState.quota.maxNumFiles == 0 &&
-                    SteamKvInjector::ReadAppQuota(appId, q, f) && f > 0 && q > 0 &&
-                    f != kFallbackMaxFiles) {
-                    publishState.quota.quotaBytes = q;
-                    publishState.quota.maxNumFiles = f;
-                    publishState.quota.fetchedAtUnix = static_cast<uint64_t>(time(nullptr));
-                    publishState.quota.lastSeenBuildId = publishState.appBuildId;
-                    LOG("[NS] CompleteBatch(pub) app=%u: captured PICS quota=%llu files=%u",
-                        appId, (unsigned long long)q, f);
-                }
-            }
-
-            // Native over-quota eviction before publishing.
-            uint64_t evictBytes = publishState.quota.quotaBytes;
-            uint32_t evictFiles = publishState.quota.maxNumFiles;
-            {
-                uint64_t liveBytes = 0; uint32_t liveFiles = 0;
-                if (SteamKvInjector::ReadAppQuota(appId, liveBytes, liveFiles) &&
-                    liveFiles > 0) {
-                    evictBytes = liveBytes;
-                    evictFiles = liveFiles;
-                }
-            }
-            auto evicted = ApplyNativeOverQuotaEviction(accountId, appId,
-                                                        publishState.files,
-                                                        evictBytes, evictFiles);
-            if (!evicted.empty())
-                LOG("[NS] CompleteBatch(pub) app=%u: evicting %zu over-quota file(s)",
-                    appId, evicted.size());
-
-            publishState.cn = publishCN;
-            publishState.appBuildId = publishBuildId;
-            if (CloudStorage::PublishCloudState(accountId, appId, publishState,
-                                                /*lockOnly=*/false)) {
-                LOG("[NS] CompleteBatch(pub): publish %d/%d succeeded for app %u at CN=%llu",
-                    attempt, kMaxAttempts, appId, (unsigned long long)publishCN);
-                if (!evicted.empty()) {
-                    auto m = CloudStorage::LoadLocalManifest(accountId, appId);
-                    for (const auto& name : evicted) {
-                        m.erase(name);
-                        CloudStorage::DeleteBlobStaged(accountId, appId, name);
-                    }
-                    CloudStorage::SaveManifestLocal(accountId, appId, m);
-                }
-                publishSucceeded = true;
-                PendingOpsJournal::RecordUploadBatchEnd(accountId, appId);
-                break;
-            }
-            LOG("[NS] CompleteBatch(pub): publish %d/%d failed for app %u",
-                attempt, kMaxAttempts, appId);
-        }
-
-        if (!publishSucceeded) {
-            // Nothing reached the cloud: downgrade to UploadPending, not clear.
-            // RecordUploadBatchEnd here would drop the marker and let stale cloud
-            // state overwrite unpublished saves.
-            PendingOpsJournal::RecordUploadBatchInterrupted(accountId, appId);
-            LOG("[NS] CompleteBatch(pub): all publish attempts exhausted for app %u "
-                "-- upload left pending", appId);
-        }
-        // Resolve the barrier BEFORE GC — session release must not wait on housekeeping.
-        publishPromise.set_value();
-        // GC is best-effort housekeeping; runs after the barrier is released.
-        if (publishSucceeded)
-            CloudStorage::GarbageCollectBlobs(accountId, appId);
-    }).detach();
+    job.uploads = uploads;
+    job.deletes = deletes;
+    StartPublish(std::move(job));
 
     BatchTracker_Clear(accountId, appId, batch.batchId);
     LOG("[NS] CompleteBatch app=%u CN=%llu returned to Steam in %lldms "
