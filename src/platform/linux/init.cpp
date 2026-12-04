@@ -121,7 +121,8 @@ static void* Initialize(void*) {
     dlclose(loaderBarrier);
     // Registered after static construction: flush/join before static teardown.
     std::atexit(Shutdown);
-    // The new client first runs a bootstrap process also named steam. Retain
+    // The new client first runs a bootstrap process also named steam. Outside
+    // pressure-vessel (where OnLoad could not tell them apart), retain
     // LD_PRELOAD until the process that actually maps steamclient is identified.
     size_t size = 0;
     uintptr_t base = 0;
@@ -178,12 +179,25 @@ static void* Initialize(void*) {
     return nullptr;
 }
 
+// The Linux64 client runs inside Steam's pressure-vessel container. The
+// bootstrap process outside it is also named steam and must keep LD_PRELOAD
+// so the client inherits it; only the client carries these markers.
+static bool IsContainedSteamClient() {
+    const char* container = getenv("container");
+    return container && strcmp(container, "pressure-vessel") == 0 &&
+        access("/run/pressure-vessel", F_OK) == 0;
+}
+
 __attribute__((constructor)) static void OnLoad() {
     char comm[64]{};
     FILE* file = fopen("/proc/self/comm", "r");
     if (!file) return;
     fgets(comm, sizeof(comm), file); fclose(file);
     if (strcmp(comm, "steam\n") != 0) return;
+    // In the client, drop our entry now: the process is still single-threaded
+    // and Steam starts its web helpers within the first second, long before
+    // steamclient is mapped. Without the markers, Initialize cleans up later.
+    if (IsContainedSteamClient()) CleanPreload();
     g_started.store(true);
     g_threadCreated = pthread_create(&g_thread, nullptr, Initialize, nullptr) == 0;
 }
