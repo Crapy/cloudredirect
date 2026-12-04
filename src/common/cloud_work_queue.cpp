@@ -41,6 +41,15 @@ static constexpr int                     WORKER_THREAD_COUNT = 8;
 // Tests set it to 1 for deterministic, single-worker repro runs.
 static std::atomic<int>                  g_workerThreadCount{WORKER_THREAD_COUNT};
 
+#ifdef CLOUDREDIRECT_TESTING
+static std::function<void()>             g_beforeIdleWaitHook;  // guarded by g_queueMutex
+
+void SetBeforeIdleWaitHookForTesting(std::function<void()> hook) {
+    std::lock_guard<std::mutex> lock(g_queueMutex);
+    g_beforeIdleWaitHook = std::move(hook);
+}
+#endif
+
 static constexpr int                     MAX_DRAIN_REQUEUES = 3;
 static constexpr int                     FAIL_THRESHOLD     = 5;
 static constexpr auto                    RECENT_UPLOAD_TTL = std::chrono::seconds(120);
@@ -89,6 +98,7 @@ static void EnsureDefaultReporter() {
 static void OnCloudSuccess();
 static void OnCloudFailure(const char* operation, const std::string& path);
 static void WorkerLoop(int threadId);
+static void StopWorkersAndNotify();
 static bool RequeueFromWorker(WorkItem item);
 static void RequeueFailedWorkForPrefixLocked(const std::string& prefix);
 static bool HasFailedWorkForPrefix(const std::string& prefix);
@@ -283,6 +293,9 @@ static void WorkerLoop(int threadId) {
                     if (queued.notBefore < soonest) soonest = queued.notBefore;
                 }
                 if (soonest == kNoDeferred) {
+#ifdef CLOUDREDIRECT_TESTING
+                    if (g_beforeIdleWaitHook) g_beforeIdleWaitHook();
+#endif
                     g_queueCV.wait(lock);
                 } else {
                     g_queueCV.wait_until(lock, soonest);
@@ -651,8 +664,7 @@ void Init(ICloudProvider* provider) {
 void Init(ICloudProvider* provider, Reporter reporter) {
     // Reuse existing workers if still running.
     if (g_workerRunning.load()) {
-        g_workerRunning = false;
-        g_queueCV.notify_all();
+        StopWorkersAndNotify();
         for (auto& t : g_workerThreads) {
             if (t.joinable()) t.join();
         }
@@ -701,10 +713,22 @@ void SetWorkerThreadCount(int count) {
     g_workerThreadCount.store(count);
 }
 
+// Clear g_workerRunning under g_queueMutex: a worker that has just checked
+// havePending() under the mutex and not yet entered its untimed wait() would
+// otherwise miss the notify and sleep forever, and the POSIX join in Shutdown
+// has no timeout. SetShuttingDown()'s notify wakes the workers right before
+// Shutdown(), which made this window easy to hit in short CLI sessions.
+static void StopWorkersAndNotify() {
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        g_workerRunning = false;
+    }
+    g_queueCV.notify_all();
+}
+
 void Shutdown() {
     g_shuttingDown.store(true, std::memory_order_seq_cst);
-    g_workerRunning = false;
-    g_queueCV.notify_all();
+    StopWorkersAndNotify();
 
     // 5s bounded wait for workers; detach stragglers blocked on cloud I/O.
     auto joinDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);

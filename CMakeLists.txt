@@ -574,6 +574,24 @@ if(UNIX AND TARGET CloudRedirect::NativeHttp AND
     target_link_libraries(save_snapshots_tests PRIVATE CloudRedirect::NativeHttp pthread dl)
     add_test(NAME save_snapshots_tests COMMAND save_snapshots_tests)
     set_tests_properties(save_snapshots_tests PROPERTIES TIMEOUT 120)
+
+    # Same objects; repeated worker start/stop must never hang (lost wakeup).
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/cloud_work_queue_shutdown_tests.cpp")
+        get_target_property(_cr_snapshot_test_sources save_snapshots_tests SOURCES)
+        list(REMOVE_ITEM _cr_snapshot_test_sources tests/save_snapshots_tests.cpp)
+        add_executable(cloud_work_queue_shutdown_tests
+            tests/cloud_work_queue_shutdown_tests.cpp ${_cr_snapshot_test_sources})
+        target_include_directories(cloud_work_queue_shutdown_tests PRIVATE
+            src/common src/providers src/platform/linux)
+        target_compile_definitions(cloud_work_queue_shutdown_tests PRIVATE CLOUDREDIRECT_TESTING
+            MINIZ_NO_STDIO _GLIBCXX_USE_CXX11_ABI=0 _FILE_OFFSET_BITS=64
+            CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
+        target_compile_options(cloud_work_queue_shutdown_tests PRIVATE -UNDEBUG)
+        target_link_libraries(cloud_work_queue_shutdown_tests PRIVATE
+            CloudRedirect::NativeHttp pthread dl)
+        add_test(NAME cloud_work_queue_shutdown_tests COMMAND cloud_work_queue_shutdown_tests)
+        set_tests_properties(cloud_work_queue_shutdown_tests PROPERTIES TIMEOUT 120)
+    endif()
 endif()
 
 if(UNIX AND EXISTS "${CMAKE_SOURCE_DIR}/tests/linux64_account_context_tests.cpp")

@@ -30,6 +30,12 @@ void Init(ICloudProvider* provider);
 void Init(ICloudProvider* provider, Reporter reporter);
 void Shutdown();
 void SetShuttingDown();
+
+#ifdef CLOUDREDIRECT_TESTING
+// Called by a worker, with the queue mutex held, right before it parks in its
+// untimed idle wait. Lets a test hold a worker inside that window.
+void SetBeforeIdleWaitHookForTesting(std::function<void()> hook);
+#endif
 void EnqueueWork(WorkItem item);
 void DrainQueue();
 bool DrainQueueForApp(uint32_t accountId, uint32_t appId);
