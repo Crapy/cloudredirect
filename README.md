@@ -91,6 +91,33 @@ The upstream Headcrab installer currently pins an older CloudRedirect binary.
 Running it again can overwrite this build. Keep the archive and printed
 rollback command so the native library and CLI can be restored as a matched pair.
 
+## Save snapshots
+
+CloudRedirect keeps a history of each game's saves on this device, so a bad
+overwrite, a wrong choice in Steam's sync-conflict dialog or a broken save can
+be undone.
+
+- **When:** every time a game's saves sync (usually when you quit the game),
+  CloudRedirect records the synced state. If that sync replaces a save another
+  device uploaded, that save is kept too. Saves made while offline are recorded
+  as "Not uploaded yet".
+- **Where:** in `snapshots/` next to the local save cache
+  (`~/.config/CloudRedirect/snapshots` on Linux, `<Steam>\cloud_redirect\snapshots`
+  on Windows). Identical files are stored once. Snapshots are local to the
+  device; they are not uploaded.
+- **How many:** the newest 30 automatic snapshots per game. Set
+  `"snapshot_keep"` in `config.json` (0 turns automatic snapshots off, up to
+  1000); it applies after Steam restarts. Snapshots you take yourself and the
+  "Before restore" snapshots are never deleted automatically.
+- **Restoring:** quit Steam completely, then restore from the Snapshots tab of
+  the Linux app, or with
+  `cloud_redirect_cli snapshot-restore <provider> <account_id> <app_id> <snapshot_id> <cloud_root>`
+  (`snapshot-list` shows the ids; `--dry-run` previews the change). The current
+  saves are first kept as "Before restore" snapshots, so a restore can be undone.
+  The snapshot becomes the newest cloud save; start Steam and launch the game to
+  download it. If Steam reports a sync conflict, choose the Cloud save.
+- "Remove All Data" in the Linux app also deletes the snapshots.
+
 ## Building from source (Windows)
 
 ### Prerequisites

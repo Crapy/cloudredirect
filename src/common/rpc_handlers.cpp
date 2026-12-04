@@ -15,6 +15,7 @@
 #include "pending_ops_journal.h"
 #include "file_util.h"
 #include "remotecache_repair.h"
+#include "save_snapshots.h"
 #include "steam_kv_injector.h"
 #include "vdf.h"
 #include "log.h"
@@ -1892,7 +1893,14 @@ struct PublishJob {
 };
 
 // Runs on a background thread. Returns true once the cloud holds publishCN.
-bool RunPublish(const PublishJob& job) {
+// When this call itself published, *outBase gets the cloud state it replaced,
+// *outPublished the state it uploaded (both for save snapshots), and
+// *outDidPublish is true. It stays false when the cloud already held publishCN.
+bool RunPublish(const PublishJob& job,
+                CloudStorage::CloudAppState* outBase = nullptr,
+                CloudStorage::CloudAppState* outPublished = nullptr,
+                bool* outDidPublish = nullptr) {
+    if (outDidPublish) *outDidPublish = false;
     const uint32_t accountId = job.accountId;
     const uint32_t appId = job.appId;
     const uint64_t publishCN = job.publishCN;
@@ -1933,6 +1941,9 @@ bool RunPublish(const PublishJob& job) {
             publishSucceeded = true;
             break;
         }
+        // GC deletes this state's unreferenced blobs once we publish; a save
+        // snapshot keeps them (it may be another device's progress).
+        CloudStorage::CloudAppState attemptBase = publishState;
 
         // Apply the batch as a delta; rebuilding from local cache truncates
         // thin manifests.
@@ -2014,10 +2025,14 @@ bool RunPublish(const PublishJob& job) {
 
         publishState.cn = publishCN;
         if (job.buildId) publishState.appBuildId = *job.buildId;
+        CloudStorage::CloudAppState attemptPublished;
         if (CloudStorage::PublishCloudState(accountId, appId, publishState,
-                                            /*lockOnly=*/false)) {
+                                            /*lockOnly=*/false, &attemptPublished)) {
             LOG("[NS] CompleteBatch(pub): publish %d/%d succeeded for app %u at CN=%llu",
                 attempt, kMaxAttempts, appId, (unsigned long long)publishCN);
+            if (outBase) *outBase = std::move(attemptBase);
+            if (outPublished) *outPublished = std::move(attemptPublished);
+            if (outDidPublish) *outDidPublish = true;
             if (!evicted.empty()) {
                 auto m = CloudStorage::LoadLocalManifest(accountId, appId);
                 for (const auto& name : evicted) {
@@ -2057,10 +2072,40 @@ void StartPublish(PublishJob job) {
             publishPromise.set_value();
             return;
         }
-        const bool publishSucceeded = RunPublish(job);
+        CloudStorage::CloudAppState snapBase, snapPublished;
+        bool didPublish = false;
+        const bool publishSucceeded = RunPublish(job, &snapBase, &snapPublished, &didPublish);
         // Resolve the barrier BEFORE GC — session release must not wait on housekeeping.
         publishPromise.set_value();
-        // GC is best-effort housekeeping; runs after the barrier is released.
+        // Save snapshots, then GC (best-effort housekeeping), after the barrier.
+        // One lock for both, so GC never deletes blobs a capture still needs.
+        auto snapMtx = SaveSnapshots::AppMutex(job.accountId, job.appId);
+        std::lock_guard<std::mutex> snapLock(*snapMtx);
+        try {
+            if (didPublish) {
+                SaveSnapshots::CaptureAfterPublish(job.accountId, job.appId,
+                                                   snapBase, snapPublished);
+            } else if (!publishSucceeded &&
+                       (!job.uploads->empty() || !job.deletes->empty())) {
+                // Offline: the commit is only on this device so far.
+                SaveSnapshots::OfflineBatch offline;
+                offline.cn = job.publishCN;
+                offline.uploads = *job.uploads;
+                offline.deletes = *job.deletes;
+                for (const auto& [name, meta] : *job.uploadMeta) {
+                    SaveSnapshots::FileRef ref;
+                    ref.sha = meta.sha;
+                    ref.size = meta.size;
+                    ref.timestamp = meta.timestamp;
+                    offline.uploadMeta.emplace(name, std::move(ref));
+                }
+                SaveSnapshots::CaptureCommittedOffline(job.accountId, job.appId, offline);
+            }
+        } catch (const std::exception& e) {
+            LOG("[NS] CompleteBatch(pub) app %u: save snapshot threw: %s", job.appId, e.what());
+        } catch (...) {
+            LOG("[NS] CompleteBatch(pub) app %u: save snapshot threw", job.appId);
+        }
         if (publishSucceeded)
             CloudStorage::GarbageCollectBlobs(job.accountId, job.appId);
     }).detach();

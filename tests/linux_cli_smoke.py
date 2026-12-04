@@ -42,6 +42,14 @@ def steam_fixture(library, steamclient, env):
         process.communicate("exit\n", timeout=10)
 
 
+def cli_json(cli, env, *args):
+    result = subprocess.run([cli, *args], env=env, text=True,
+                            capture_output=True, timeout=60)
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    assert lines, (args, result.returncode, result.stderr)
+    return result.returncode, json.loads(lines[-1])
+
+
 def diagnose(cli, env):
     result = subprocess.run([cli, "--diagnose", "--json"], env=env,
                             text=True, capture_output=True, timeout=20)
@@ -123,4 +131,52 @@ with tempfile.TemporaryDirectory(prefix="cloudredirect-cli-test-") as home:
         report(metadata)
         alias = diagnose(cli, env)
         assert alias["loaded"] and alias["ready"], alias
-print("Linux CLI export and diagnostic smoke checks passed")
+
+    # Save snapshots in local-only mode: take one, change the save, restore it.
+    cloud_root = str(config) + "/"
+    save_dir = config / "storage" / "123" / "456"
+    save_dir.mkdir(parents=True)
+    save = save_dir / "slot1.sav"
+    save.write_bytes(b"first save")
+    code, made = cli_json(cli, env, "snapshot-create", "local", "123", "456", cloud_root, "smoke")
+    assert code == 0 and made["success"] and made["id"], made
+    code, listed = cli_json(cli, env, "snapshot-list", "123", "456", cloud_root)
+    assert code == 0 and len(listed["snapshots"]) == 1, listed
+    first = listed["snapshots"][0]
+    assert first["id"] == made["id"] and first["kind"] == "manual", first
+    assert first["label"] == "smoke" and first["file_count"] == 1, first
+    assert first["files"][0]["name"] == "slot1.sav" and first["files"][0]["size"] == 10, first
+    code, apps = cli_json(cli, env, "snapshot-apps", "123", cloud_root)
+    assert code == 0 and [a["app_id"] for a in apps["apps"]] == [456], apps
+
+    save.write_bytes(b"second save, longer")
+    code, preview = cli_json(cli, env, "snapshot-restore", "local", "123", "456",
+                             made["id"], cloud_root, "--dry-run")
+    assert code == 0 and preview["dry_run"] and preview["changed"] == 1, preview
+    assert preview["local_only"] and not preview["steam_running"], preview
+    assert save.read_bytes() == b"second save, longer"
+
+    with steam_fixture(real_library, steamclient, env):
+        code, refused = cli_json(cli, env, "snapshot-restore", "local", "123", "456",
+                                 made["id"], cloud_root)
+        assert code == 1 and refused["error_code"] == "steam_running", refused
+    assert save.read_bytes() == b"second save, longer"
+
+    code, restored = cli_json(cli, env, "snapshot-restore", "local", "123", "456",
+                              made["id"], cloud_root)
+    assert code == 0 and restored["success"] and restored["new_cn"] == 1, restored
+    assert len(restored["pre_restore_ids"]) == 1, restored
+    assert save.read_bytes() == b"first save"
+    assert (save_dir / "cn.cloudredirect").read_text().strip() == "1"
+
+    code, listed = cli_json(cli, env, "snapshot-list", "123", "456", cloud_root)
+    kinds = sorted(s["kind"] for s in listed["snapshots"])
+    assert kinds == ["auto", "manual", "pre-restore"], listed
+    code, deleted = cli_json(cli, env, "snapshot-delete", "123", "456", made["id"], cloud_root)
+    assert code == 0 and deleted["success"], deleted
+    code, listed = cli_json(cli, env, "snapshot-list", "123", "456", cloud_root)
+    assert len(listed["snapshots"]) == 2, listed
+    code, missing = cli_json(cli, env, "snapshot-restore", "local", "123", "456",
+                             made["id"], cloud_root)
+    assert code == 1 and missing["error_code"] == "snapshot_not_found", missing
+print("Linux CLI export, diagnostic and snapshot smoke checks passed")

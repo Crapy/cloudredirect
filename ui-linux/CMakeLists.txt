@@ -72,6 +72,7 @@ qt_add_qml_module(cloud-redirect-ui
         qml/pages/DashboardPage.qml
         qml/pages/AppsPage.qml
         qml/pages/BackupsPage.qml
+        qml/pages/SnapshotsPage.qml
         qml/pages/CloudProviderPage.qml
         qml/pages/StatsPage.qml
         qml/pages/MigrationPage.qml

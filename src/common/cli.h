@@ -42,6 +42,20 @@ std::string CmdPruneLocalLegacyMetadata(const std::string& cloudRoot);
 std::string CmdPublishFullManifest(const std::string& provider, const std::string& accountId, const std::string& appId,
                                    const std::string& cloudRoot);
 
+// Save snapshots (local history of committed saves; see save_snapshots.h).
+std::string CmdSnapshotApps(const std::string& accountId, const std::string& cloudRoot);
+std::string CmdSnapshotList(const std::string& accountId, const std::string& appId,
+                            const std::string& cloudRoot);
+std::string CmdSnapshotCreate(const std::string& provider, const std::string& accountId,
+                              const std::string& appId, const std::string& cloudRoot,
+                              const std::string& label);
+std::string CmdSnapshotDelete(const std::string& accountId, const std::string& appId,
+                              const std::string& snapshotId, const std::string& cloudRoot);
+// Refuses (error_code "steam_running") while Steam runs, unless dryRun.
+std::string CmdSnapshotRestore(const std::string& provider, const std::string& accountId,
+                               const std::string& appId, const std::string& snapshotId,
+                               const std::string& cloudRoot, bool dryRun);
+
 } // namespace CloudRedirectCli
 
 // Unified C export for CLI launchers (both Windows and Linux)

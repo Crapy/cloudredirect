@@ -12,12 +12,15 @@ ApplicationWindow {
     title: "CloudRedirect"
     visible: true
 
+    // Index of the Setup tab in tabBar / the StackLayout below.
+    readonly property int setupTabIndex: 5
+
     // Navigate to Setup tab after deploy/undeploy actions if needed
     Connections {
         target: deployer
         function onCheckCompleted() {
             if (deployer && (!deployer.alreadyDeployed || deployer.updateAvailable)) {
-                tabBar.currentIndex = 4  // Setup tab
+                tabBar.currentIndex = root.setupTabIndex
             }
         }
     }
@@ -25,7 +28,7 @@ ApplicationWindow {
     // Auto-update prompt on first launch + initial setup navigation
     Component.onCompleted: {
         if (deployer && (!deployer.alreadyDeployed || deployer.updateAvailable)) {
-            tabBar.currentIndex = 4
+            tabBar.currentIndex = root.setupTabIndex
         }
         if (backend && backend.shouldOfferAutoUpdates()) {
             autoUpdateDialog.open()
@@ -179,6 +182,7 @@ ApplicationWindow {
             TabButton { text: "Dashboard";      width: implicitWidth }
             TabButton { text: "Apps";           width: implicitWidth }
             TabButton { text: "Backups";        width: implicitWidth }
+            TabButton { text: "Snapshots";      width: implicitWidth }
             TabButton { text: "Cloud Provider"; width: implicitWidth }
             TabButton { text: "Setup";          width: implicitWidth }
             TabButton { text: "Stats Sync";     width: implicitWidth }
@@ -193,6 +197,7 @@ ApplicationWindow {
             DashboardPage {}
             AppsPage {}
             BackupsPage {}
+            SnapshotsPage {}
             CloudProviderPage {}
             SetupPage {}
             StatsPage {}

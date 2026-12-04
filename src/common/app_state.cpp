@@ -568,7 +568,8 @@ StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId) {
 }
 
 bool PublishCloudState(uint32_t accountId, uint32_t appId,
-                       const CloudAppState& state, bool lockOnly) {
+                       const CloudAppState& state, bool lockOnly,
+                       CloudAppState* outPublished) {
     InflightSyncScope guard;
     if (!guard) return false;
     if (!g_stateProvider || !g_stateProvider->IsAuthenticated()) {
@@ -635,6 +636,7 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
 
     LOG("[AppState] PublishCloudState app %u: published CN=%llu, %zu files",
         appId, verified.cn, verified.files.size());
+    if (outPublished) *outPublished = std::move(verified);
     return true;
 }
 

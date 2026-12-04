@@ -37,6 +37,21 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                                    bool* found = nullptr,
                                    const std::string& expectedShaHex = {});
 
+// Download one CAS blob by content hash for a save snapshot. The content is
+// SHA-checked and never written to the local cache. Missing means the blob is
+// confirmed absent (complete listing + definite CheckExists); Error is anything
+// else (network, no provider, mismatched content).
+enum class BlobFetch { Ok, Missing, Error };
+BlobFetch DownloadBlobBySha(uint32_t accountId, uint32_t appId,
+                            const std::string& filename,
+                            const std::vector<uint8_t>& sha,
+                            std::vector<uint8_t>& out);
+
+// Upload save content to its CAS paths (blobs/<name>/<sha>), skipping blobs
+// that already exist, and record the hashes as durable for the publish verifier.
+bool UploadCasBlobs(uint32_t accountId, uint32_t appId,
+                    std::vector<std::pair<std::string, std::vector<uint8_t>>> files);
+
 bool DeleteBlob(uint32_t accountId, uint32_t appId,
                 const std::string& filename);
 bool DeleteBlobStaged(uint32_t accountId, uint32_t appId,

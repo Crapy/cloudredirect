@@ -72,6 +72,8 @@ set(COMMON_SOURCES
     src/common/local_storage.cpp
     src/common/local_metadata_store.cpp
     src/common/legacy_metadata_cleanup.cpp
+    src/common/save_snapshots.cpp
+    src/common/snapshot_ops.cpp
     src/common/cli.cpp
     src/common/cloud_provider_base.cpp
     src/common/sigv4.cpp
@@ -525,6 +527,53 @@ if(UNIX AND EXISTS "${CMAKE_SOURCE_DIR}/tests/gdrive_provider_tests.cpp")
     target_link_libraries(gdrive_provider_tests PRIVATE pthread)
     add_test(NAME gdrive_provider_tests COMMAND gdrive_provider_tests)
     set_tests_properties(gdrive_provider_tests PROPERTIES TIMEOUT 60)
+endif()
+
+# Save snapshots against a real LocalDiskProvider "cloud" in a temp folder.
+if(UNIX AND TARGET CloudRedirect::NativeHttp AND
+   EXISTS "${CMAKE_SOURCE_DIR}/tests/save_snapshots_tests.cpp")
+    add_executable(save_snapshots_tests
+        tests/save_snapshots_tests.cpp
+        src/common/save_snapshots.cpp
+        src/common/snapshot_ops.cpp
+        src/common/cloud_work_queue.cpp
+        src/common/cloud_storage.cpp
+        src/common/local_storage.cpp
+        src/common/local_metadata_store.cpp
+        src/common/legacy_metadata_cleanup.cpp
+        src/common/manifest_store.cpp
+        src/common/app_state.cpp
+        src/common/coop_yield.cpp
+        src/common/token_store.cpp
+        src/common/cloud_staging.cpp
+        src/common/pending_ops_journal.cpp
+        src/common/json.cpp
+        src/common/cloud_provider_base.cpp
+        src/common/sigv4.cpp
+        src/common/sha256_hmac.cpp
+        src/common/autocloud_scan.cpp
+        src/common/vdf.cpp
+        src/common/miniz.c
+        src/common/miniz_tdef.c
+        src/common/miniz_tinfl.c
+        src/common/miniz_zip.c
+        src/providers/google_drive.cpp
+        src/providers/onedrive.cpp
+        src/providers/local_disk_provider.cpp
+        src/providers/s3_provider.cpp
+        src/providers/r2_provider.cpp
+        src/platform/linux/log.cpp
+        src/platform/linux/platform_linux.cpp
+        src/platform/linux/http_util.cpp
+        src/platform/linux/http_transport_linux.cpp
+        src/platform/linux/token_store_linux.cpp)
+    target_include_directories(save_snapshots_tests PRIVATE src/common src/providers src/platform/linux)
+    target_compile_definitions(save_snapshots_tests PRIVATE CLOUDREDIRECT_TESTING MINIZ_NO_STDIO
+        _GLIBCXX_USE_CXX11_ABI=0 _FILE_OFFSET_BITS=64 CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
+    target_compile_options(save_snapshots_tests PRIVATE -UNDEBUG)
+    target_link_libraries(save_snapshots_tests PRIVATE CloudRedirect::NativeHttp pthread dl)
+    add_test(NAME save_snapshots_tests COMMAND save_snapshots_tests)
+    set_tests_properties(save_snapshots_tests PROPERTIES TIMEOUT 120)
 endif()
 
 if(UNIX AND EXISTS "${CMAKE_SOURCE_DIR}/tests/linux64_account_context_tests.cpp")

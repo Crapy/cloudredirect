@@ -23,6 +23,8 @@
 #include <QAtomicInt>
 #include <QThread>
 #include <QVariantMap>
+#include <algorithm>
+#include <memory>
 #include <unistd.h>
 #include <fcntl.h>
 #include <cerrno>
@@ -330,6 +332,7 @@ void Backend::loadConfig()
     m_statsSyncEnabled = obj.value("stats_sync_enabled").toBool(true);
     m_syncAchievements = obj.value("sync_achievements").toBool(false);
     m_syncPlaytime = obj.value("sync_playtime").toBool(false);
+    m_snapshotKeep = qBound(0, obj.value("snapshot_keep").toInt(30), 1000);
     fprintf(stderr, "[Backend] loadConfig: provider=%s syncFolder=%s notifications=%s\n",
         m_providerName.toUtf8().constData(), m_syncFolderPath.toUtf8().constData(),
         m_notificationsEnabled ? "true" : "false");
@@ -405,6 +408,7 @@ void Backend::saveConfig()
     obj["stats_sync_enabled"] = m_statsSyncEnabled;
     obj["sync_achievements"] = m_syncAchievements;
     obj["sync_playtime"] = m_syncPlaytime;
+    obj["snapshot_keep"] = m_snapshotKeep;
 
     // Atomic write: write to temp, then rename
     QString tempPath = configPath + ".tmp";
@@ -484,6 +488,17 @@ void Backend::setSyncPlaytime(bool enabled)
     m_syncPlaytime = enabled;
     saveConfig();
     emit settingsChanged();
+}
+
+bool Backend::snapshotBusy() const { return m_snapshotRunning > 0; }
+
+int Backend::snapshotKeep() const { return m_snapshotKeep; }
+void Backend::setSnapshotKeep(int keep)
+{
+    keep = qBound(0, keep, 1000);
+    if (m_snapshotKeep == keep) return;
+    m_snapshotKeep = keep;
+    saveConfig();  // emits settingsChanged
 }
 
 QVariantList Backend::getManagedApps()
@@ -604,7 +619,13 @@ void Backend::resolveAppNames()
         if (app.name.startsWith("App ") && !m_nameCache.contains(app.appId))
             ids.append(QString::number(app.appId));
     }
-    
+    // Games that only have snapshots are not in m_apps; name them too.
+    for (uint32_t id : std::as_const(m_extraNameIds)) {
+        const QString idStr = QString::number(id);
+        if (!m_nameCache.contains(id) && !ids.contains(idStr))
+            ids.append(idStr);
+    }
+
     if (ids.isEmpty()) {
         emit appNamesResolved();
         return;
@@ -2630,4 +2651,392 @@ bool Backend::switchActiveProvider(const QString &provider)
     m_providerPath = tokenPath;
     emit settingsChanged();
     return true;
+}
+
+// ── Save snapshots ──────────────────────────────────────────────────────
+//
+// The native library keeps a content-addressed snapshot store under
+// <config>/snapshots/. The CLI lists, takes, deletes and restores snapshots;
+// each command prints one (nested) JSON object on stdout.
+
+static const char *kSnapshotNoAccount =
+    "No Steam account found. Sign in to Steam once, then try again.";
+
+// Accepts a JSON number or a numeric string.
+static qint64 snapshotJsonInt(const QJsonValue &v, qint64 fallback = 0)
+{
+    if (v.isString()) {
+        bool ok = false;
+        const qint64 n = v.toString().toLongLong(&ok);
+        return ok ? n : fallback;
+    }
+    return v.toInteger(fallback);
+}
+
+static QString snapshotKindLabel(const QString &kind)
+{
+    if (kind == "auto")        return "Automatic";
+    if (kind == "cloud")       return "Other device";
+    if (kind == "manual")      return "Manual";
+    if (kind == "pre-restore") return "Before restore";
+    return kind.isEmpty() ? QStringLiteral("Snapshot") : kind;
+}
+
+// Snapshot ids come from the CLI; refuse anything that could read as a flag.
+static bool snapshotIdValid(const QString &id)
+{
+    return !id.isEmpty() && !id.startsWith('-') && !id.contains(QRegularExpression("\\s"));
+}
+
+QString Backend::snapshotCloudRoot() const
+{
+    return crConfigDir() + "/";
+}
+
+void Backend::setSnapshotRunning(int delta)
+{
+    const bool wasBusy = m_snapshotRunning > 0;
+    m_snapshotRunning = qMax(0, m_snapshotRunning + delta);
+    if (wasBusy != (m_snapshotRunning > 0))
+        emit snapshotBusyChanged();
+}
+
+void Backend::failSnapshotCli(const QString &error, SnapshotCallback callback)
+{
+    // Results always arrive after the call returns, so QML can set its
+    // loading state after calling without the result racing ahead of it.
+    QTimer::singleShot(0, this, [error, callback]() {
+        callback(false, QJsonObject(), error);
+    });
+}
+
+bool Backend::beginSnapshotMutation(const QString &op, uint appId)
+{
+    QString error;
+    if (m_snapshotMutating)
+        error = "Another snapshot operation is still running. Wait for it to finish.";
+    else if (m_accountId.isEmpty())
+        error = kSnapshotNoAccount;
+    if (error.isEmpty()) {
+        m_snapshotMutating = true;
+        return true;
+    }
+    QTimer::singleShot(0, this, [this, op, appId, error]() {
+        emit snapshotOperationFinished(op, appId, false, error, QVariantMap());
+    });
+    return false;
+}
+
+void Backend::runSnapshotCli(const QString &op, const QStringList &args, int timeoutMs,
+                             SnapshotCallback callback)
+{
+    const QString cli = cliExecutablePath();
+    if (cli.isEmpty()) {
+        failSnapshotCli("CloudRedirect is not deployed. Deploy it from the Setup tab first.",
+                        callback);
+        return;
+    }
+
+    // Changes to saves are always logged; reads only when something went wrong.
+    const bool audit = op == "create" || op == "delete" || op == "restore";
+    const QString context = args.join(' ');
+
+    auto *proc = new QProcess(this);
+    proc->setProcessChannelMode(QProcess::SeparateChannels);
+    setSnapshotRunning(+1);
+
+    // Exactly one of launch failure, timeout or exit reports the result. The
+    // process object lives until the process has exited either way.
+    auto reported = std::make_shared<bool>(false);
+    auto report = [this, reported, callback](bool ok, const QJsonObject &obj, const QString &error) {
+        if (*reported) return;
+        *reported = true;
+        setSnapshotRunning(-1);
+        callback(ok, obj, error);
+    };
+
+    QTimer *timer = nullptr;
+    if (timeoutMs > 0) {
+        timer = new QTimer(proc);
+        timer->setSingleShot(true);
+        connect(timer, &QTimer::timeout, this, [this, proc, context, timeoutMs, report]() {
+            appendCliLog(context + " (timed out, stopping it)", QString());
+            // SIGTERM first: flatpak-spawn forwards it to the host CLI, while
+            // a SIGKILL of flatpak-spawn would leave the CLI running.
+            proc->terminate();
+            QTimer::singleShot(5000, proc, [proc]() {
+                if (proc->state() != QProcess::NotRunning)
+                    proc->kill();
+            });
+            report(false, QJsonObject(),
+                   QString("Timed out after %1 seconds. Try again.").arg(timeoutMs / 1000));
+        });
+        timer->start(timeoutMs);
+    }
+
+    connect(proc, &QProcess::errorOccurred, this,
+            [this, proc, context, report](QProcess::ProcessError err) {
+        // Every other error is followed by finished().
+        if (err != QProcess::FailedToStart) return;
+        appendCliLog(context + " (failed to launch)", proc->errorString());
+        report(false, QJsonObject(), "Could not start the CloudRedirect CLI: " + proc->errorString());
+        proc->deleteLater();
+    });
+
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc, timer, context, audit, report](int exitCode, QProcess::ExitStatus status) {
+        if (timer) timer->stop();
+        proc->deleteLater();
+        const QByteArray out = proc->readAllStandardOutput().trimmed();
+        const QString errText = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+
+        // The whole of stdout is one JSON object; it nests, so don't search
+        // for the last '{'. If a stray log line ever precedes it, the object
+        // is still the last line (it is printed compact).
+        QJsonParseError perr;
+        QJsonDocument doc = QJsonDocument::fromJson(out, &perr);
+        if (perr.error != QJsonParseError::NoError) {
+            const QByteArray lastLine = out.mid(out.lastIndexOf('\n') + 1).trimmed();
+            QJsonParseError lineErr;
+            const QJsonDocument lineDoc = QJsonDocument::fromJson(lastLine, &lineErr);
+            if (lineErr.error == QJsonParseError::NoError && lineDoc.isObject()) {
+                doc = lineDoc;
+                perr = lineErr;
+            }
+        }
+        QJsonObject obj;
+        bool ok = false;
+        QString error;
+        if (perr.error == QJsonParseError::NoError && doc.isObject()) {
+            obj = doc.object();
+            ok = obj.value("success").toBool(false);
+            if (!ok) {
+                error = obj.value("error").toString();
+                if (error.isEmpty())
+                    error = QString("The snapshot command failed (exit code %1).").arg(exitCode);
+            }
+        } else if (errText.contains("Unknown command")) {
+            error = "This CloudRedirect build has no snapshot support. "
+                    "Update CloudRedirect from the Setup tab.";
+        } else if (status == QProcess::CrashExit) {
+            error = "The CloudRedirect CLI stopped unexpectedly.";
+        } else if (exitCode != 0) {
+            error = QString("The CloudRedirect CLI failed (exit code %1).").arg(exitCode);
+        } else {
+            error = "The CloudRedirect CLI returned an unreadable response.";
+        }
+
+        if (audit || !ok || !errText.isEmpty()) {
+            QString text = errText;
+            if (audit || !ok)
+                text += "\n" + QString::fromUtf8(out.left(8192));
+            appendCliLog(QString("%1 (exit %2)%3").arg(context).arg(exitCode)
+                             .arg(ok ? QString() : ": " + error),
+                         text);
+        }
+        report(ok, obj, error);
+    });
+
+    QString program;
+    QStringList launchArgs;
+    cliLaunch(cli, args, program, launchArgs);
+    proc->start(program, launchArgs);
+}
+
+void Backend::refreshSnapshotApps()
+{
+    const quint64 gen = ++m_snapshotAppsGen;
+    auto done = [this, gen](bool ok, const QJsonObject &obj, const QString &error) {
+        if (gen != m_snapshotAppsGen) return;  // superseded by a newer refresh
+        if (!ok) {
+            emit snapshotAppsLoaded(QVariantList(), error);
+            return;
+        }
+        QVariantList apps;
+        bool needNames = false;
+        for (const QJsonValue &v : obj.value("apps").toArray()) {
+            const QJsonObject o = v.toObject();
+            const qint64 id = snapshotJsonInt(o.value("app_id"));
+            if (id <= 0 || id > 0xFFFFFFFFLL) continue;
+            const uint appId = static_cast<uint>(id);
+            QVariantMap m;
+            m["appId"] = appId;
+            m["count"] = snapshotJsonInt(o.value("count"));
+            m["latestCreated"] = snapshotJsonInt(o.value("latest_created"));
+            m["diskBytes"] = snapshotJsonInt(o.value("disk_bytes"));
+            apps.append(m);
+            if (!m_nameCache.contains(appId) && !m_extraNameIds.contains(appId)) {
+                m_extraNameIds.insert(appId);
+                needNames = true;
+            }
+        }
+        if (needNames)
+            QTimer::singleShot(0, this, &Backend::resolveAppNames);
+        emit snapshotAppsLoaded(apps, QString());
+    };
+
+    if (m_accountId.isEmpty()) {
+        failSnapshotCli(kSnapshotNoAccount, done);
+        return;
+    }
+    runSnapshotCli("apps", {"snapshot-apps", m_accountId, snapshotCloudRoot()}, 30000, done);
+}
+
+void Backend::listSnapshots(uint appId)
+{
+    const quint64 gen = ++m_snapshotListGen[appId];
+    auto done = [this, appId, gen](bool ok, const QJsonObject &obj, const QString &error) {
+        if (m_snapshotListGen.value(appId) != gen) return;  // superseded
+        if (!ok) {
+            emit snapshotsLoaded(appId, QVariantList(), error);
+            return;
+        }
+        QList<QVariantMap> rows;
+        for (const QJsonValue &v : obj.value("snapshots").toArray()) {
+            const QJsonObject s = v.toObject();
+            const QString id = s.value("id").toString();
+            if (id.isEmpty()) continue;
+
+            QVariantList files;
+            for (const QJsonValue &fv : s.value("files").toArray()) {
+                const QJsonObject f = fv.toObject();
+                const qint64 size = snapshotJsonInt(f.value("size"));
+                QVariantMap fm;
+                fm["name"] = f.value("name").toString();
+                fm["size"] = size;
+                fm["sizeFormatted"] = formatSize(size);
+                fm["ts"] = snapshotJsonInt(f.value("ts"));
+                files.append(fm);
+            }
+
+            const QString kind = s.value("kind").toString();
+            const qint64 totalSize = snapshotJsonInt(s.value("total_size"));
+            QVariantMap m;
+            m["id"] = id;
+            m["created"] = snapshotJsonInt(s.value("created"));
+            m["cn"] = snapshotJsonInt(s.value("cn"));
+            m["kind"] = kind;
+            m["kindLabel"] = snapshotKindLabel(kind);
+            m["label"] = s.value("label").toString();
+            m["machine"] = s.value("machine").toString();  // optional
+            m["fileCount"] = snapshotJsonInt(s.value("file_count"), files.size());
+            m["totalSize"] = totalSize;
+            m["sizeFormatted"] = formatSize(totalSize);
+            m["files"] = files;
+            rows.append(m);
+        }
+        // The CLI lists newest first; keep that even if it ever doesn't.
+        std::stable_sort(rows.begin(), rows.end(), [](const QVariantMap &a, const QVariantMap &b) {
+            return a.value("created").toLongLong() > b.value("created").toLongLong();
+        });
+        QVariantList list;
+        for (const QVariantMap &m : rows)
+            list.append(m);
+        emit snapshotsLoaded(appId, list, QString());
+    };
+
+    if (m_accountId.isEmpty()) {
+        failSnapshotCli(kSnapshotNoAccount, done);
+        return;
+    }
+    runSnapshotCli("list",
+                   {"snapshot-list", m_accountId, QString::number(appId), snapshotCloudRoot()},
+                   30000, done);
+}
+
+void Backend::createSnapshot(uint appId, const QString &label)
+{
+    if (!beginSnapshotMutation("create", appId))
+        return;
+
+    // One line of plain text, and never something the CLI could take for a flag.
+    QString clean = label;
+    clean.replace(QRegularExpression("[\\x00-\\x1f\\x7f]"), " ");
+    clean = clean.simplified();
+    while (clean.startsWith('-'))
+        clean.remove(0, 1);
+    clean = clean.trimmed().left(80);
+
+    QStringList args = {"snapshot-create", m_providerName, m_accountId,
+                        QString::number(appId), snapshotCloudRoot()};
+    if (!clean.isEmpty())
+        args << clean;
+
+    runSnapshotCli("create", args, 30000,
+                   [this, appId](bool ok, const QJsonObject &obj, const QString &error) {
+        m_snapshotMutating = false;
+        QString message = error;
+        if (ok) {
+            message = obj.value("skipped_duplicate").toBool(false)
+                ? "The current save is the same as the latest snapshot, so no new snapshot was needed."
+                : "Snapshot taken.";
+        }
+        emit snapshotOperationFinished("create", appId, ok, message, obj.toVariantMap());
+    });
+}
+
+void Backend::deleteSnapshot(uint appId, const QString &snapshotId)
+{
+    if (!beginSnapshotMutation("delete", appId))
+        return;
+
+    auto done = [this, appId](bool ok, const QJsonObject &obj, const QString &error) {
+        m_snapshotMutating = false;
+        emit snapshotOperationFinished("delete", appId, ok,
+                                       ok ? QStringLiteral("Snapshot deleted.") : error,
+                                       obj.toVariantMap());
+    };
+    if (!snapshotIdValid(snapshotId)) {
+        failSnapshotCli("Invalid snapshot.", done);
+        return;
+    }
+    runSnapshotCli("delete",
+                   {"snapshot-delete", m_accountId, QString::number(appId), snapshotId,
+                    snapshotCloudRoot()},
+                   30000, done);
+}
+
+void Backend::previewRestore(uint appId, const QString &snapshotId)
+{
+    const quint64 gen = ++m_snapshotPreviewGen;
+    auto done = [this, appId, snapshotId, gen](bool ok, const QJsonObject &obj, const QString &error) {
+        if (gen != m_snapshotPreviewGen) return;  // superseded
+        emit restorePreviewReady(appId, snapshotId, obj.toVariantMap(), ok ? QString() : error);
+    };
+
+    if (m_accountId.isEmpty()) {
+        failSnapshotCli(kSnapshotNoAccount, done);
+        return;
+    }
+    if (!snapshotIdValid(snapshotId)) {
+        failSnapshotCli("Invalid snapshot.", done);
+        return;
+    }
+    // A dry run still compares with the cloud, so it can take a moment.
+    runSnapshotCli("preview",
+                   {"snapshot-restore", m_providerName, m_accountId, QString::number(appId),
+                    snapshotId, snapshotCloudRoot(), "--dry-run"},
+                   30000, done);
+}
+
+void Backend::restoreSnapshot(uint appId, const QString &snapshotId)
+{
+    if (!beginSnapshotMutation("restore", appId))
+        return;
+
+    auto done = [this, appId](bool ok, const QJsonObject &obj, const QString &error) {
+        m_snapshotMutating = false;
+        emit snapshotOperationFinished("restore", appId, ok,
+                                       ok ? QStringLiteral("Restore complete.") : error,
+                                       obj.toVariantMap());
+    };
+    if (!snapshotIdValid(snapshotId)) {
+        failSnapshotCli("Invalid snapshot.", done);
+        return;
+    }
+    // No timeout: a restore uploads a whole save and must not be cut off.
+    runSnapshotCli("restore",
+                   {"snapshot-restore", m_providerName, m_accountId, QString::number(appId),
+                    snapshotId, snapshotCloudRoot()},
+                   0, done);
 }

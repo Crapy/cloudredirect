@@ -6,6 +6,9 @@
 #include <QVariantMap>
 #include <QNetworkAccessManager>
 #include <QSet>
+#include <QHash>
+#include <QJsonObject>
+#include <functional>
 
 class QProcess;
 
@@ -29,6 +32,10 @@ class Backend : public QObject
     Q_PROPERTY(QString accountId READ accountId NOTIFY statusChanged)
     Q_PROPERTY(QString accountName READ accountName NOTIFY statusChanged)
     Q_PROPERTY(QString version READ version CONSTANT)
+    // True while any snapshot CLI command is running.
+    Q_PROPERTY(bool snapshotBusy READ snapshotBusy NOTIFY snapshotBusyChanged)
+    // Automatic snapshots kept per game (config.json "snapshot_keep"; 0 = off).
+    Q_PROPERTY(int snapshotKeep READ snapshotKeep WRITE setSnapshotKeep NOTIFY settingsChanged)
 
 public:
     explicit Backend(QObject *parent = nullptr);
@@ -57,6 +64,9 @@ public:
     void setSyncAchievements(bool enabled);
     bool syncPlaytime() const;
     void setSyncPlaytime(bool enabled);
+    bool snapshotBusy() const;
+    int snapshotKeep() const;
+    void setSnapshotKeep(int keep);
 
     Q_INVOKABLE QVariantList getManagedApps();
     Q_INVOKABLE QVariantList getAppDetails();
@@ -120,6 +130,20 @@ public:
     // Cancels an in-flight scan or migration.
     Q_INVOKABLE void cancelMigration();
 
+    // Save snapshots, all via the native CLI and all asynchronous.
+    // Emits snapshotAppsLoaded.
+    Q_INVOKABLE void refreshSnapshotApps();
+    // Emits snapshotsLoaded.
+    Q_INVOKABLE void listSnapshots(uint appId);
+    // Emits snapshotOperationFinished("create", ...).
+    Q_INVOKABLE void createSnapshot(uint appId, const QString &label);
+    // Emits snapshotOperationFinished("delete", ...).
+    Q_INVOKABLE void deleteSnapshot(uint appId, const QString &snapshotId);
+    // Dry-run restore. Emits restorePreviewReady.
+    Q_INVOKABLE void previewRestore(uint appId, const QString &snapshotId);
+    // Emits snapshotOperationFinished("restore", ...). No timeout.
+    Q_INVOKABLE void restoreSnapshot(uint appId, const QString &snapshotId);
+
 signals:
     void statusChanged();
     void appsChanged();
@@ -141,7 +165,33 @@ signals:
 
     void providerTestFinished(const QString &provider, bool ok, const QString &error);
 
+    void snapshotBusyChanged();
+    // apps: [{appId, count, latestCreated, diskBytes}]; error is empty on success.
+    void snapshotAppsLoaded(const QVariantList &apps, const QString &error);
+    // snapshots: newest first, see Backend::listSnapshots for the fields.
+    void snapshotsLoaded(uint appId, const QVariantList &snapshots, const QString &error);
+    // preview: the CLI's dry-run JSON object as-is (snake_case keys).
+    void restorePreviewReady(uint appId, const QString &snapshotId,
+                             const QVariantMap &preview, const QString &error);
+    // op: "create", "delete" or "restore"; result: the CLI's JSON object as-is.
+    void snapshotOperationFinished(const QString &op, uint appId, bool ok,
+                                   const QString &message, const QVariantMap &result);
+
 private:
+    // ok is true only when the CLI printed a JSON object with "success": true.
+    // obj is that object (also on failure, when there was one); error is a
+    // user-facing message when !ok.
+    using SnapshotCallback = std::function<void(bool ok, const QJsonObject &obj, const QString &error)>;
+    void runSnapshotCli(const QString &op, const QStringList &args, int timeoutMs,
+                        SnapshotCallback callback);
+    // Reports a request that never reached the CLI, asynchronously like a run.
+    void failSnapshotCli(const QString &error, SnapshotCallback callback);
+    QString snapshotCloudRoot() const;
+    void setSnapshotRunning(int delta);
+    // Claims the single create/delete/restore slot, or reports why it can't
+    // (another one running, no account) via snapshotOperationFinished.
+    bool beginSnapshotMutation(const QString &op, uint appId);
+
     QString resolveTokenPath(const QString &provider) const;
     QString cliExecutablePath() const;
     void cliLaunch(const QString &cliPath, const QStringList &cliArgs,
@@ -218,4 +268,12 @@ private:
     bool m_migCompleted = false;
     QString m_migError;
     QString m_migLastError;
+
+    int m_snapshotKeep = 30;
+    int m_snapshotRunning = 0;          // snapshot CLI processes in flight
+    bool m_snapshotMutating = false;    // a create/delete/restore is in flight
+    quint64 m_snapshotAppsGen = 0;      // drops superseded snapshot-apps results
+    QHash<uint, quint64> m_snapshotListGen;  // same, per app for snapshot-list
+    quint64 m_snapshotPreviewGen = 0;   // same, for dry-run restores
+    QSet<uint32_t> m_extraNameIds;      // snapshot-only apps to name via the store
 };

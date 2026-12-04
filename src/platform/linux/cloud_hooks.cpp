@@ -11,6 +11,7 @@
 #include "app_state.h"
 #include "local_storage.h"
 #include "pending_ops_journal.h"
+#include "save_snapshots.h"
 #include "cloud_storage.h"
 #include "cloud_provider.h"
 #include "cloud_provider_base.h" // g_uploadInFlightCapBytes
@@ -220,6 +221,7 @@ static void EnsureInitialized() {
 
         // Initialize CloudStorage with cloud provider from config.json
         std::unique_ptr<ICloudProvider> provider;
+        int snapshotKeep = -1;   // save snapshots per game; -1 = default
         std::string configPath = cloudRedirectRoot + "config.json";
         std::ifstream configFile(configPath);
         if (configFile) {
@@ -251,6 +253,9 @@ static void EnsureInitialized() {
                     g_uploadInFlightCapBytes.store((uint64_t)mb << 20,
                         std::memory_order_relaxed);
             }
+            // Automatic save snapshots kept per game (0 = off). Clamped by Init.
+            if (cfg["snapshot_keep"].type == Json::Type::Number)
+                snapshotKeep = static_cast<int>(cfg["snapshot_keep"].integer());
             // Cache whether ANY stats feature is on -- hot path checks this.
             g_statsSyncEnabled.store(
                 MetadataSync::syncAchievements.load(std::memory_order_relaxed) ||
@@ -300,10 +305,13 @@ static void EnsureInitialized() {
         }
 
         CloudStorage::Init(cloudRedirectRoot, std::move(provider));
-    
+
         LocalStorage::Init(storageRoot);
         LocalMetadataStore::Init(storageRoot);
         PendingOpsJournal::Init(storageRoot);
+        SaveSnapshots::Init(cloudRedirectRoot, snapshotKeep);
+        LOG("[Linux] Save snapshots: keeping %d automatic snapshot(s) per game",
+            SaveSnapshots::KeepAuto());
         HttpServer::Start(storageRoot, CloudIntercept::GetAccountId());
 
         // Stats/achievement/playtime subsystem; skipped entirely when disabled.

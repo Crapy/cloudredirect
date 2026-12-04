@@ -19,6 +19,7 @@
 #include "cloud_provider.h"
 #include "cloud_provider_base.h" // g_uploadInFlightCapBytes
 #include "pending_ops_journal.h"
+#include "save_snapshots.h"
 #include "json.h"
 #include "legacy_metadata_cleanup.h"
 #include "file_util.h"
@@ -4563,6 +4564,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         }
     }
 
+    int snapshotKeep = -1;   // save snapshots per game; -1 = default
     std::ifstream configFile(FileUtil::Utf8ToPath(configPath));
     if (configFile) {
         std::string configStr((std::istreambuf_iterator<char>(configFile)), {});
@@ -4626,6 +4628,10 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
                     std::memory_order_relaxed);
         }
 
+        // Automatic save snapshots kept per game (0 = off). Clamped by Init.
+        if (cfg["snapshot_keep"].type == Json::Type::Number)
+            snapshotKeep = static_cast<int>(cfg["snapshot_keep"].integer());
+
         // Lua sync requires SteamTools.
         if (MetadataSync::steamToolsPresent.load(std::memory_order_relaxed)) {
             if (cfg["sync_luas"].type == Json::Type::Bool)
@@ -4675,6 +4681,9 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
     }
 
     CloudStorage::Init(cloudRoot, std::move(provider));
+    SaveSnapshots::Init(cloudRoot, snapshotKeep);
+    LOG("[NS] Save snapshots: keeping %d automatic snapshot(s) per game",
+        SaveSnapshots::KeepAuto());
     g_startupMetadataScheduled.store(false);
 
     // Native stats / playtime store (cloud-backed). Must come after CloudStorage.

@@ -97,8 +97,11 @@ void NoteOwnClientId(uint64_t clientId);
 
 // Publish cloud state. Refuses to regress CN (re-checks provider).
 // lockOnly=true skips blob verify/heal (session-release publish only).
+// outPublished (optional) receives the state actually uploaded, after
+// verify/heal dropped any entry whose blob is not durable.
 bool PublishCloudState(uint32_t accountId, uint32_t appId,
-                       const CloudAppState& state, bool lockOnly = false);
+                       const CloudAppState& state, bool lockOnly = false,
+                       CloudAppState* outPublished = nullptr);
 
 std::string SerializeState(const CloudAppState& state);
 bool DeserializeState(const std::string& json, CloudAppState& outState);

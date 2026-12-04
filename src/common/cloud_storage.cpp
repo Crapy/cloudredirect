@@ -1585,6 +1585,97 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
     return {};
 }
 
+static bool IsBlobIndexPopulated(uint32_t accountId, uint32_t appId) {
+    uint64_t key = (static_cast<uint64_t>(accountId) << 32) | appId;
+    std::lock_guard<std::mutex> lk(g_blobIndexMutex);
+    auto it = g_blobIndex.find(key);
+    return it != g_blobIndex.end() && it->second.populated;
+}
+
+BlobFetch DownloadBlobBySha(uint32_t accountId, uint32_t appId,
+                            const std::string& filename,
+                            const std::vector<uint8_t>& sha,
+                            std::vector<uint8_t>& out) {
+    out.clear();
+    if (sha.size() != 20 || appId == CloudIntercept::kAccountScopeAppId ||
+        CloudIntercept::IsReservedBlobFilename(filename)) {
+        return BlobFetch::Error;
+    }
+    InflightSyncScope guard;
+    if (!guard || !g_provider || !g_provider->IsAuthenticated()) return BlobFetch::Error;
+
+    const std::string shaHex = ShaToHex(sha);
+    // Content must hash to the requested SHA: a filename-addressed legacy blob may
+    // hold a different version than the one asked for.
+    auto tryPath = [&](const std::string& path) -> bool {
+        if (path.empty()) return false;
+        std::vector<uint8_t> data;
+        if (!g_provider->Download(path, data)) return false;
+        if (FileUtil::SHA1(data.data(), data.size()) != sha) {
+            LOG("[CloudStorage] DownloadBlobBySha app %u: %s does not hash to %s",
+                appId, path.c_str(), shaHex.c_str());
+            return false;
+        }
+        out = std::move(data);
+        return true;
+    };
+
+    const std::string canonical = CloudBlobPathByNameAndSHA(accountId, appId, filename, shaHex);
+    if (tryPath(canonical)) return BlobFetch::Ok;
+    if (tryPath(CloudBlobPathBySHA(accountId, appId, shaHex))) return BlobFetch::Ok;
+    // Identical content is stored once, under the first filename that uploaded it.
+    const std::string bySha = ResolveBlobCloudPathBySHA(accountId, appId, shaHex);
+    if (!bySha.empty() && bySha != canonical && tryPath(bySha)) return BlobFetch::Ok;
+    if (tryPath(CloudBlobPath(accountId, appId, filename))) return BlobFetch::Ok;
+
+    // Missing only on a definite answer: a complete listing has no blob with this
+    // content and the canonical path is confirmed absent. Anything else is an error.
+    if (bySha.empty() && IsBlobIndexPopulated(accountId, appId) &&
+        g_provider->CheckExists(canonical) == ICloudProvider::ExistsStatus::Missing) {
+        return BlobFetch::Missing;
+    }
+    return BlobFetch::Error;
+}
+
+bool UploadCasBlobs(uint32_t accountId, uint32_t appId,
+                    std::vector<std::pair<std::string, std::vector<uint8_t>>> files) {
+    if (files.empty()) return true;
+    if (appId == CloudIntercept::kAccountScopeAppId) return false;
+    InflightSyncScope guard;
+    if (!guard || !g_provider || !g_provider->IsAuthenticated()) return false;
+
+    std::vector<ICloudProvider::UploadItem> items;
+    std::vector<std::string> shaHexes;
+    items.reserve(files.size());
+    shaHexes.reserve(files.size());
+    for (auto& [filename, data] : files) {
+        if (CloudIntercept::IsReservedBlobFilename(filename)) {
+            LOG("[CloudStorage] UploadCasBlobs app %u: rejecting reserved filename %s",
+                appId, filename.c_str());
+            return false;
+        }
+        std::string shaHex = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
+        ICloudProvider::UploadItem item;
+        item.path = CloudBlobPathByNameAndSHA(accountId, appId, filename, shaHex);
+        item.data = std::move(data);
+        items.push_back(std::move(item));
+        shaHexes.push_back(std::move(shaHex));
+    }
+
+    // UploadBatch skips blobs that already exist (CAS), so re-uploads are cheap.
+    const bool ok = g_provider->UploadBatch(items);
+    InvalidateBlobIndex(accountId, appId);
+    InvalidateBlobListingCache(accountId, appId);
+    if (!ok) {
+        LOG("[CloudStorage] UploadCasBlobs app %u: batch upload of %zu blob(s) failed",
+            appId, items.size());
+        return false;
+    }
+    // Durable this session, so the publish verifier won't re-list or drop them.
+    RecordDurableBlobShas(accountId, appId, shaHexes);
+    return true;
+}
+
 bool DeleteBlob(uint32_t accountId, uint32_t appId,
                 const std::string& filename) {
     if (!DeleteBlobStaged(accountId, appId, filename)) return false;

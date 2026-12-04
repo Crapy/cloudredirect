@@ -11,13 +11,16 @@
 #include "file_util.h"
 #include "json.h"
 #include "log.h"
+#include "save_snapshots.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -30,6 +33,7 @@
 #ifdef _WIN32
 #include <Windows.h>
 #include <Shlobj.h>
+#include <TlHelp32.h>
 #else
 #include <unistd.h>
 #include <pwd.h>
@@ -1310,6 +1314,311 @@ std::string CmdGcBlobs(const std::string& provider, const std::string& accountId
     });
 }
 
+// ---- Save snapshots --------------------------------------------------------
+
+namespace {
+
+Json::Value JBool(bool b) {
+    Json::Value v;
+    v.type = Json::Type::Bool;
+    v.boolVal = b;
+    return v;
+}
+
+Json::Value JNum(uint64_t n) { return Json::Number(static_cast<double>(n)); }
+
+Json::Value JStrings(const std::vector<std::string>& items) {
+    Json::Value arr = Json::Array();
+    for (const auto& s : items) arr.arrVal.push_back(Json::String(s));
+    return arr;
+}
+
+std::string SnapshotError(const std::string& message, const std::string& code) {
+    Json::Value out = Json::Object();
+    out.objVal["success"] = JBool(false);
+    out.objVal["error"] = Json::String(message);
+    if (!code.empty()) out.objVal["error_code"] = Json::String(code);
+    return Json::Stringify(out);
+}
+
+std::string ReadConfigJson() {
+    std::string configDir = GetConfigDir();
+    if (configDir.empty()) return "";
+    std::ifstream f(FileUtil::Utf8ToPath(configDir + "config.json"), std::ios::binary);
+    if (!f) return "";
+    return std::string((std::istreambuf_iterator<char>(f)), {});
+}
+
+int ReadSnapshotKeep() {
+    Json::Value cfg = Json::Parse(ReadConfigJson());
+    if (cfg.type == Json::Type::Object && cfg["snapshot_keep"].type == Json::Type::Number)
+        return static_cast<int>(cfg["snapshot_keep"].integer());
+    return -1;
+}
+
+// A restore must not run under a live Steam: its in-memory manifest and change
+// number caches would overwrite the restored state at the next upload.
+bool IsSteamRunning() {
+#ifdef _WIN32
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    for (BOOL ok = Process32FirstW(snap, &pe); ok && !found; ok = Process32NextW(snap, &pe))
+        found = _wcsicmp(pe.szExeFile, L"steam.exe") == 0;
+    CloseHandle(snap);
+    return found;
+#else
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it("/proc", ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string pid = it->path().filename().string();
+        if (pid.empty() || pid.find_first_not_of("0123456789") != std::string::npos) continue;
+        std::ifstream comm(it->path() / "comm");
+        std::string name;
+        if (comm && std::getline(comm, name) && name == "steam") return true;
+    }
+    return false;
+#endif
+}
+
+// "" / "local" = local-only (no provider). Otherwise an initialized,
+// authenticated provider, or false with a user-facing error.
+bool OpenCliProvider(const std::string& provider, std::unique_ptr<ICloudProvider>& out,
+                     std::string& err) {
+    out.reset();
+    if (provider.empty() || provider == "local") return true;
+    std::string initPath;
+    if (provider == "folder") {
+        Json::Value cfg = Json::Parse(ReadConfigJson());
+        if (cfg.type == Json::Type::Object) {
+            initPath = cfg["sync_path"].str();
+            if (initPath.empty()) initPath = cfg["sync_folder_path"].str();
+        }
+        if (initPath.empty()) { err = "No sync folder is configured"; return false; }
+    } else {
+        initPath = GetTokenPath(provider);
+        if (initPath.empty()) { err = "Cannot determine config directory"; return false; }
+    }
+    auto prov = CreateCloudProvider(provider);
+    if (!prov) { err = "Unknown provider: " + provider; return false; }
+    if (!prov->Init(initPath)) { err = "Couldn't connect to " + provider; return false; }
+    if (!prov->IsAuthenticated()) {
+        prov->Shutdown();
+        err = "Not signed in to " + provider;
+        return false;
+    }
+    out = std::move(prov);
+    return true;
+}
+
+bool ParseAccountApp(const std::string& accountId, const std::string& appId,
+                     uint32_t& outAccount, uint32_t& outApp) {
+    outAccount = static_cast<uint32_t>(std::strtoul(accountId.c_str(), nullptr, 10));
+    outApp = static_cast<uint32_t>(std::strtoul(appId.c_str(), nullptr, 10));
+    return outAccount != 0 && outApp != 0;
+}
+
+// Local stores the snapshot code reads and writes (no provider, no threads).
+std::string InitSnapshotLocal(const std::string& cloudRootArg, uint32_t accountId, uint32_t appId) {
+    std::string cloudRoot = NormalizeCloudRoot(cloudRootArg);
+    if (cloudRoot.empty()) return "";
+    std::string storageRoot = cloudRoot + "storage/";
+#ifdef _WIN32
+    for (auto& c : storageRoot) { if (c == '/') c = '\\'; }
+#endif
+    LocalStorage::Init(storageRoot);
+    LocalMetadataStore::Init(storageRoot);
+    if (appId != 0) {
+        LocalStorage::InitApp(accountId, appId);
+        LocalMetadataStore::InitApp(accountId, appId);
+    }
+    PendingOpsJournal::Init(storageRoot);
+    SaveSnapshots::Init(cloudRoot, ReadSnapshotKeep());
+    return cloudRoot;
+}
+
+Json::Value SnapshotToCliJson(const SaveSnapshots::Snapshot& s) {
+    Json::Value o = Json::Object();
+    o.objVal["id"] = Json::String(s.id);
+    o.objVal["created"] = JNum(s.createdUnix);
+    o.objVal["cn"] = JNum(s.cn);
+    o.objVal["kind"] = Json::String(SaveSnapshots::KindName(s.kind));
+    o.objVal["label"] = Json::String(s.label);
+    o.objVal["machine"] = Json::String(s.machine);
+    o.objVal["file_count"] = JNum(s.files.size());
+    o.objVal["total_size"] = JNum(s.TotalSize());
+    std::vector<std::string> names;
+    for (const auto& [name, ref] : s.files) names.push_back(name);
+    std::sort(names.begin(), names.end());
+    Json::Value files = Json::Array();
+    for (const auto& name : names) {
+        const auto& ref = s.files.at(name);
+        Json::Value f = Json::Object();
+        f.objVal["name"] = Json::String(name);
+        f.objVal["size"] = JNum(ref.size);
+        f.objVal["ts"] = JNum(ref.timestamp);
+        files.arrVal.push_back(std::move(f));
+    }
+    o.objVal["files"] = std::move(files);
+    return o;
+}
+
+} // namespace
+
+std::string CmdSnapshotApps(const std::string& accountId, const std::string& cloudRoot) {
+    uint32_t acct = static_cast<uint32_t>(std::strtoul(accountId.c_str(), nullptr, 10));
+    if (acct == 0) return SnapshotError("Invalid account_id", "invalid_args");
+    if (InitSnapshotLocal(cloudRoot, acct, 0).empty())
+        return SnapshotError("cloud_root is required", "invalid_args");
+    Json::Value apps = Json::Array();
+    for (const auto& a : SaveSnapshots::ListApps(acct)) {
+        Json::Value o = Json::Object();
+        o.objVal["app_id"] = JNum(a.appId);
+        o.objVal["count"] = JNum(a.count);
+        o.objVal["latest_created"] = JNum(a.latestCreated);
+        o.objVal["disk_bytes"] = JNum(a.diskBytes);
+        apps.arrVal.push_back(std::move(o));
+    }
+    Json::Value out = Json::Object();
+    out.objVal["success"] = JBool(true);
+    out.objVal["apps"] = std::move(apps);
+    return Json::Stringify(out);
+}
+
+std::string CmdSnapshotList(const std::string& accountId, const std::string& appId,
+                            const std::string& cloudRoot) {
+    uint32_t acct = 0, app = 0;
+    if (!ParseAccountApp(accountId, appId, acct, app))
+        return SnapshotError("Invalid account_id or app_id", "invalid_args");
+    if (InitSnapshotLocal(cloudRoot, acct, app).empty())
+        return SnapshotError("cloud_root is required", "invalid_args");
+    Json::Value list = Json::Array();
+    for (const auto& s : SaveSnapshots::List(acct, app)) list.arrVal.push_back(SnapshotToCliJson(s));
+    Json::Value out = Json::Object();
+    out.objVal["success"] = JBool(true);
+    out.objVal["disk_bytes"] = JNum(SaveSnapshots::DiskBytes(acct, app));
+    out.objVal["keep"] = Json::Number(SaveSnapshots::KeepAuto());
+    out.objVal["snapshots"] = std::move(list);
+    return Json::Stringify(out);
+}
+
+std::string CmdSnapshotCreate(const std::string& provider, const std::string& accountId,
+                              const std::string& appId, const std::string& cloudRootArg,
+                              const std::string& label) {
+    uint32_t acct = 0, app = 0;
+    if (!ParseAccountApp(accountId, appId, acct, app))
+        return SnapshotError("Invalid account_id or app_id", "invalid_args");
+    std::unique_ptr<ICloudProvider> prov;
+    std::string err;
+    if (!OpenCliProvider(provider, prov, err)) return SnapshotError(err, "cloud_unavailable");
+    std::string cloudRoot = InitSnapshotLocal(cloudRootArg, acct, app);
+    if (cloudRoot.empty()) {
+        if (prov) prov->Shutdown();
+        return SnapshotError("cloud_root is required", "invalid_args");
+    }
+    CloudStorageCliGuard cloudSession;
+    CloudStorage::Init(cloudRoot, std::move(prov));
+
+    auto mtx = SaveSnapshots::AppMutex(acct, app);
+    std::lock_guard<std::mutex> lock(*mtx);
+    const std::string snapLabel = label.empty() ? std::string("Manual") : label;
+    SaveSnapshots::CaptureResult r;
+    std::string source = "local";
+    // The cloud copy is the current save unless this device has a newer commit.
+    if (CloudStorage::IsCloudActive()) {
+        auto fetched = CloudStorage::FetchCloudState(acct, app);
+        if (fetched.status == CloudStorage::StateFetchStatus::Ok && !fetched.state.files.empty() &&
+            fetched.state.cn >= LocalStorage::GetChangeNumber(acct, app)) {
+            r = SaveSnapshots::CaptureCloudState(acct, app, fetched.state,
+                                                 SaveSnapshots::Kind::Manual, snapLabel,
+                                                 /*allowMissing=*/false,
+                                                 /*skipIfSameAsNewest=*/false);
+            if (r.ok) source = "cloud";
+        }
+    }
+    if (!r.ok)
+        r = SaveSnapshots::CaptureLocalCache(acct, app, SaveSnapshots::Kind::Manual, snapLabel,
+                                             /*skipIfSameAsNewest=*/false);
+    cloudSession.Finish();
+
+    if (!r.ok) return SnapshotError(r.error, "capture_failed");
+    Json::Value out = Json::Object();
+    out.objVal["success"] = JBool(true);
+    out.objVal["id"] = Json::String(r.id);
+    out.objVal["skipped_duplicate"] = JBool(r.skippedDuplicate);
+    out.objVal["source"] = Json::String(source);
+    return Json::Stringify(out);
+}
+
+std::string CmdSnapshotDelete(const std::string& accountId, const std::string& appId,
+                              const std::string& snapshotId, const std::string& cloudRoot) {
+    uint32_t acct = 0, app = 0;
+    if (!ParseAccountApp(accountId, appId, acct, app))
+        return SnapshotError("Invalid account_id or app_id", "invalid_args");
+    if (!SaveSnapshots::IsValidId(snapshotId))
+        return SnapshotError("Invalid snapshot id", "invalid_args");
+    if (InitSnapshotLocal(cloudRoot, acct, app).empty())
+        return SnapshotError("cloud_root is required", "invalid_args");
+    auto mtx = SaveSnapshots::AppMutex(acct, app);
+    std::lock_guard<std::mutex> lock(*mtx);
+    if (!SaveSnapshots::Delete(acct, app, snapshotId))
+        return SnapshotError("No snapshot with that id", "snapshot_not_found");
+    Json::Value out = Json::Object();
+    out.objVal["success"] = JBool(true);
+    return Json::Stringify(out);
+}
+
+std::string CmdSnapshotRestore(const std::string& provider, const std::string& accountId,
+                               const std::string& appId, const std::string& snapshotId,
+                               const std::string& cloudRootArg, bool dryRun) {
+    uint32_t acct = 0, app = 0;
+    if (!ParseAccountApp(accountId, appId, acct, app))
+        return SnapshotError("Invalid account_id or app_id", "invalid_args");
+    if (!SaveSnapshots::IsValidId(snapshotId))
+        return SnapshotError("Invalid snapshot id", "snapshot_not_found");
+    const bool steamRunning = IsSteamRunning();
+    if (steamRunning && !dryRun)
+        return SnapshotError("Quit Steam completely (Steam > Exit) and try again", "steam_running");
+
+    std::unique_ptr<ICloudProvider> prov;
+    std::string err;
+    if (!OpenCliProvider(provider, prov, err)) return SnapshotError(err, "cloud_unavailable");
+    std::string cloudRoot = InitSnapshotLocal(cloudRootArg, acct, app);
+    if (cloudRoot.empty()) {
+        if (prov) prov->Shutdown();
+        return SnapshotError("cloud_root is required", "invalid_args");
+    }
+    CloudStorageCliGuard cloudSession;
+    CloudStorage::Init(cloudRoot, std::move(prov));
+
+    SaveSnapshots::RestoreOptions opts;
+    opts.dryRun = dryRun;
+    auto r = SaveSnapshots::Restore(acct, app, snapshotId, opts);
+    cloudSession.Finish();
+
+    Json::Value out = Json::Object();
+    out.objVal["success"] = JBool(r.ok);
+    if (!r.ok) {
+        out.objVal["error"] = Json::String(r.error);
+        out.objVal["error_code"] = Json::String(r.errorCode);
+    }
+    out.objVal["dry_run"] = JBool(r.dryRun);
+    out.objVal["steam_running"] = JBool(steamRunning);
+    out.objVal["local_only"] = JBool(r.localOnly);
+    out.objVal["new_cn"] = JNum(r.newCn);
+    out.objVal["prev_cloud_cn"] = JNum(r.prevCloudCn);
+    out.objVal["prev_local_cn"] = JNum(r.prevLocalCn);
+    out.objVal["files"] = JNum(r.files);
+    out.objVal["added"] = JNum(r.added);
+    out.objVal["changed"] = JNum(r.changed);
+    out.objVal["removed"] = JNum(r.removed);
+    out.objVal["pre_restore_ids"] = JStrings(r.preRestoreIds);
+    out.objVal["warnings"] = JStrings(r.warnings);
+    out.objVal["session_active_elsewhere"] = JBool(r.sessionActiveElsewhere);
+    return Json::Stringify(out);
+}
+
 bool IsCliMode(int argc, char** argv) {
     return argc >= 2 && strcmp(argv[1], "--cli") == 0;
 }
@@ -1333,7 +1642,13 @@ static void PrintUsage() {
     fprintf(stderr, "  gc-blobs <provider> <account_id> <app_id> <cloud_root>  Delete unreferenced SHA blobs from cloud\n");
     fprintf(stderr, "  scan-all <provider>                                       List all apps across all accounts (single-pass)\n");
     fprintf(stderr, "  migrate <src_provider> <dst_provider>                     Copy all cloud data from one provider to another\n");
-    fprintf(stderr, "\nProviders: gdrive, onedrive, r2, s3\n");
+    fprintf(stderr, "  snapshot-apps <account_id> <cloud_root>                   List games that have save snapshots\n");
+    fprintf(stderr, "  snapshot-list <account_id> <app_id> <cloud_root>          List one game's save snapshots\n");
+    fprintf(stderr, "  snapshot-create <provider> <account_id> <app_id> <cloud_root> [label]  Snapshot the current save\n");
+    fprintf(stderr, "  snapshot-delete <account_id> <app_id> <snapshot_id> <cloud_root>  Delete a save snapshot\n");
+    fprintf(stderr, "  snapshot-restore <provider> <account_id> <app_id> <snapshot_id> <cloud_root> [--dry-run]\n");
+    fprintf(stderr, "                                                            Make a snapshot the current save (Steam must be closed)\n");
+    fprintf(stderr, "\nProviders: gdrive, onedrive, r2, s3, folder, local\n");
 }
 
 int RunCli(int argc, char** argv) {
@@ -1454,6 +1769,44 @@ int RunCli(int argc, char** argv) {
             return 1;
         }
         result = CmdScanAll(argv[3]);
+    }
+    else if (strcmp(command, "snapshot-apps") == 0) {
+        if (argc < 5) {
+            fprintf(stderr, "Error: snapshot-apps requires <account_id> <cloud_root>\n");
+            return 1;
+        }
+        result = CmdSnapshotApps(argv[3], argv[4]);
+    }
+    else if (strcmp(command, "snapshot-list") == 0) {
+        if (argc < 6) {
+            fprintf(stderr, "Error: snapshot-list requires <account_id> <app_id> <cloud_root>\n");
+            return 1;
+        }
+        result = CmdSnapshotList(argv[3], argv[4], argv[5]);
+    }
+    else if (strcmp(command, "snapshot-create") == 0) {
+        if (argc < 7) {
+            fprintf(stderr, "Error: snapshot-create requires <provider> <account_id> <app_id> <cloud_root> [label]\n");
+            return 1;
+        }
+        result = CmdSnapshotCreate(argv[3], argv[4], argv[5], argv[6], argc >= 8 ? argv[7] : "");
+    }
+    else if (strcmp(command, "snapshot-delete") == 0) {
+        if (argc < 7) {
+            fprintf(stderr, "Error: snapshot-delete requires <account_id> <app_id> <snapshot_id> <cloud_root>\n");
+            return 1;
+        }
+        result = CmdSnapshotDelete(argv[3], argv[4], argv[5], argv[6]);
+    }
+    else if (strcmp(command, "snapshot-restore") == 0) {
+        if (argc < 8) {
+            fprintf(stderr, "Error: snapshot-restore requires <provider> <account_id> <app_id> <snapshot_id> <cloud_root> [--dry-run]\n");
+            return 1;
+        }
+        bool dryRun = false;
+        for (int i = 8; i < argc; ++i)
+            if (strcmp(argv[i], "--dry-run") == 0) dryRun = true;
+        result = CmdSnapshotRestore(argv[3], argv[4], argv[5], argv[6], argv[7], dryRun);
     }
     else if (strcmp(command, "migrate") == 0) {
         if (argc < 5) {
