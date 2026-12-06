@@ -86,6 +86,11 @@ jobs:
     # (glibc 2.31 ceiling, gcc 14), pinned by digest.
     container:
       image: registry.gitlab.steamos.cloud/steamrt/sniper/sdk@sha256:bb30053d3cd19d35c76ae69b2790dbaa1430448006f8240cb6d7e723f2d1940e
+    # Steps in a container default to sh, which rejects bash-only syntax such as
+    # ${GITHUB_SHA::7} ("Bad substitution").
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
