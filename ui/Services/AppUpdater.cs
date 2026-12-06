@@ -15,7 +15,7 @@ namespace CloudRedirect.Services;
 /// </summary>
 internal static class AppUpdater
 {
-    private const string RepoOwner = "crghofficial";
+    private const string RepoOwner = "Crapy";
     private const string RepoName = "cloudredirect";
     // Uses /releases (not /releases/latest) so prerelease/draft flags and tag
     // suffixes can be filtered client-side.

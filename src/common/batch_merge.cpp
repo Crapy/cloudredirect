@@ -6,7 +6,9 @@ namespace CloudIntercept {
 std::unordered_map<std::string, CloudStorage::FileEntry> MergeBatchIntoPublishState(
     std::unordered_map<std::string, CloudStorage::FileEntry> cloudFiles,
     const BatchMergeInputs& in) {
-    // Keep local-only files when local is ahead, without overwriting cloud.
+    // Keep local-only files when local is ahead, without overwriting cloud: the
+    // local manifest can be older than the cloud for files another device
+    // changed since (it is not rebuilt from the cloud before a batch).
     if (in.cloudCn < in.localCn) {
         for (const auto& [name, me] : in.localManifest) {
             if (cloudFiles.count(name)) continue;

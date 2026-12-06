@@ -109,11 +109,15 @@ public:
                                        bool allowInsecureHttp,
                                        bool allowInsecureTls,
                                        const QString &caCertPath);
-    Q_INVOKABLE bool shouldOfferAutoUpdates() const;
-    Q_INVOKABLE void enableAutoUpdates();
-    Q_INVOKABLE void dismissAutoUpdatePrompt();
+    // Checks this project's GitHub releases; emits flatpakUpdateAvailable.
     Q_INVOKABLE void checkForFlatpakUpdate();
+    // Downloads, verifies and installs the found bundle asynchronously;
+    // emits flatpakUpdateCompleted.
     Q_INVOKABLE void applyFlatpakUpdate();
+    // Version found by the last check ("" if none).
+    Q_INVOKABLE QString availableUpdateVersion() const;
+    // Why the last applyFlatpakUpdate failed ("" after a success).
+    Q_INVOKABLE QString lastUpdateError() const;
 
     // The provider currently active in config.json (empty if none/local).
     Q_INVOKABLE QString activeProvider() const;
@@ -178,6 +182,10 @@ signals:
                                    const QString &message, const QVariantMap &result);
 
 private:
+    void downloadUpdateBundle(const QString &expectedSha256);
+    void installUpdateBundle(const QString &path, bool reinstall = false);
+    void finishUpdate(bool ok, const QString &error);
+
     // ok is true only when the CLI printed a JSON object with "success": true.
     // obj is that object (also on failure, when there was one); error is a
     // user-facing message when !ok.
@@ -215,6 +223,8 @@ private:
     void deleteOneDriveAppData(uint appId, const QString &token);
     void listAndDeleteOneDriveFiles(const QString &folderId, const QString &token, uint appId);
     void deleteOneDriveItem(const QString &itemId, const QString &token, uint appId);
+    // pCloud/R2/S3: the UI has no client of its own, so the CLI deletes the cloud copy.
+    void deleteCliAppData(const QString &provider, uint appId);
 
     QNetworkAccessManager *m_nam = nullptr;
     QString m_steamPath;
@@ -276,4 +286,12 @@ private:
     QHash<uint, quint64> m_snapshotListGen;  // same, per app for snapshot-list
     quint64 m_snapshotPreviewGen = 0;   // same, for dry-run restores
     QSet<uint32_t> m_extraNameIds;      // snapshot-only apps to name via the store
+
+    // Self-update (see release_update.h).
+    QString m_updateVersion;
+    QString m_updateBundleName;
+    QString m_updateBundleUrl;
+    QString m_updateShaUrl;
+    QString m_updateError;
+    bool m_updateRunning = false;
 };

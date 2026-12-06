@@ -191,6 +191,11 @@ static std::optional<CloudIntercept::RpcResult> DispatchCloudRpc(
     // Linux installs no CoopYield scheduler hook. This scope contains only our
     // handlers, never an original Steam call that can suspend a Steam fiber.
     AccountScope accountScope(accountId);
+    // Steam's thread waits for the answer: bound the cloud work it waits on.
+    if (CloudProviderBudget::Active())   // another RPC's budget is still open on this thread
+        LOG("[Hook] %s app=%u starts inside another Steam-wait budget (%lld ms left)",
+            method, appId, CloudProviderBudget::RemainingMs());
+    CloudProviderBudget::Scope steamWaits(CloudProviderBudget::kSteamWait);
     if (strcmp(method, RPC_GET_CHANGELIST) == 0)    return HandleGetChangelist(appId, reqBody);
     if (strcmp(method, RPC_LAUNCH_INTENT) == 0)     return HandleLaunchIntent(appId, reqBody);
     if (strcmp(method, RPC_SUSPEND_SESSION) == 0)   return HandleSuspendSession(appId, reqBody);
@@ -314,6 +319,9 @@ static void EnsureInitialized() {
             SaveSnapshots::KeepAuto());
         HttpServer::Start(storageRoot, CloudIntercept::GetAccountId());
 
+        // Publish a save whose publish was cut off as soon as a fetch sees the cloud behind.
+        CloudIntercept::InstallCatchUpPublishOnFetch();
+
         // Stats/achievement/playtime subsystem; skipped entirely when disabled.
         if (g_statsSyncEnabled.load(std::memory_order_relaxed)) {
         // Stats sync as one account-wide blob at <accountId>/0/stats.json (appId ->
@@ -321,6 +329,7 @@ static void EnsureInitialized() {
         StatsStore::SetCloudProvider(
             // pullAll: one download of the account blob, split into per-app entries.
             [](uint32_t accountId, std::unordered_map<uint32_t, std::string>& out) -> bool {
+                CloudProviderPriority::LowScope statsCanWait;   // never ahead of saves
                 if (accountId == 0) return false;
                 std::vector<uint8_t> data;
                 auto fetch = CloudStorage::FetchCloudMetadataStatus(
@@ -342,6 +351,7 @@ static void EnsureInitialized() {
             // pushAll: RMW-merge our snapshot onto the live blob (don't clobber
             // another device) and upload once; skip if nothing changed.
             [](uint32_t accountId, const std::unordered_map<uint32_t, std::string>& all, const std::unordered_set<uint32_t>& resetApps) {
+                CloudProviderPriority::LowScope statsCanWait;   // never ahead of saves
                 // Detached worker: register with the in-flight drain so
                 // CloudStorage::Shutdown waits for the provider read below before
                 // tearing g_provider down (UAF guard).
@@ -393,6 +403,7 @@ static void EnsureInitialized() {
             },
             // pullLegacy: read one app's old per-app blob for migration into the account blob.
             [](uint32_t accountId, uint32_t appId) -> std::string {
+                CloudProviderPriority::LowScope statsCanWait;   // never ahead of saves
                 CloudStorage::InflightSyncScope guard;
                 if (!guard.entered) return std::string();
                 if (accountId == 0) return std::string();
@@ -404,6 +415,7 @@ static void EnsureInitialized() {
             },
             // pullLegacyPlaytime: read one app's first-format Playtime/<appId>.bin from cloud.
             [](uint32_t accountId, uint32_t appId) -> std::string {
+                CloudProviderPriority::LowScope statsCanWait;   // never ahead of saves
                 CloudStorage::InflightSyncScope guard;
                 if (!guard.entered) return std::string();
                 if (accountId == 0) return std::string();

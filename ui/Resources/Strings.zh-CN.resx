@@ -529,7 +529,7 @@
     <value>云存储提供商</value>
   </data>
   <data name="CloudProvider_Description" xml:space="preserve">
-    <value>配置您的 Steam 云提供商。支持 Google Drive、OneDrive、Cloudflare R2、通用 S3 提供商或本地文件夹。</value>
+    <value>配置您的 Steam 云提供商。支持 Google Drive、OneDrive、pCloud、Cloudflare R2、通用 S3 提供商或本地文件夹。</value>
   </data>
   <data name="CloudProvider_Provider" xml:space="preserve">
     <value>提供商</value>
@@ -539,6 +539,9 @@
   </data>
   <data name="CloudProvider_OneDrive" xml:space="preserve">
     <value>OneDrive</value>
+  </data>
+  <data name="CloudProvider_PCloud" xml:space="preserve">
+    <value>pCloud</value>
   </data>
   <data name="CloudProvider_FolderMappedDrive" xml:space="preserve">
     <value>文件夹 / 映射驱动器</value>
@@ -587,6 +590,18 @@
   </data>
   <data name="CloudProvider_R2CredSaved" xml:space="preserve">
     <value>凭据保存成功</value>
+  </data>
+  <data name="CloudProvider_TestConnection" xml:space="preserve">
+    <value>测试连接</value>
+  </data>
+  <data name="CloudProvider_Testing" xml:space="preserve">
+    <value>正在测试连接...</value>
+  </data>
+  <data name="CloudProvider_TestOk" xml:space="preserve">
+    <value>已连接，存储桶接受了凭据。</value>
+  </data>
+  <data name="CloudProvider_TestFailed" xml:space="preserve">
+    <value>连接失败：{0}</value>
   </data>
   <data name="CloudProvider_R2CredFound" xml:space="preserve">
     <value>凭据已配置</value>
@@ -1587,6 +1602,9 @@
   <data name="Provider_OneDrive" xml:space="preserve">
     <value>OneDrive</value>
   </data>
+  <data name="Provider_PCloud" xml:space="preserve">
+    <value>pCloud</value>
+  </data>
   <data name="Provider_FolderNetworkDrive" xml:space="preserve">
     <value>文件夹 / 映射驱动器</value>
   </data>
@@ -1976,6 +1994,274 @@
     <value>正在扫描来源提供商...</value>
   </data>
 
+  <data name="Nav_Snapshots" xml:space="preserve">
+    <value>存档快照</value>
+  </data>
+  <data name="Snapshots_Title" xml:space="preserve">
+    <value>存档快照</value>
+  </data>
+  <data name="Snapshots_Description" xml:space="preserve">
+    <value>CloudRedirect 会在每次云同步后为每个游戏的存档保留一份快照。选择一个游戏以查看其快照、创建快照或恢复较早的存档。</value>
+  </data>
+  <data name="Snapshots_SearchPlaceholder" xml:space="preserve">
+    <value>按名称或 App ID 搜索...</value>
+  </data>
+  <data name="Snapshots_Refresh" xml:space="preserve">
+    <value>刷新</value>
+  </data>
+  <data name="Snapshots_Back" xml:space="preserve">
+    <value>返回</value>
+  </data>
+  <data name="Snapshots_SnapshotNow" xml:space="preserve">
+    <value>立即创建快照</value>
+  </data>
+  <data name="Snapshots_Restore" xml:space="preserve">
+    <value>恢复</value>
+  </data>
+  <data name="Snapshots_DeleteTooltip" xml:space="preserve">
+    <value>删除此快照</value>
+  </data>
+  <data name="Snapshots_Loading" xml:space="preserve">
+    <value>正在加载快照...</value>
+  </data>
+  <data name="Snapshots_NoneForGame" xml:space="preserve">
+    <value>此游戏还没有快照。
+
+CloudRedirect 会在每次存档同步后自动创建一份，也可以使用“立即创建快照”。</value>
+  </data>
+  <data name="Snapshots_NoGames" xml:space="preserve">
+    <value>未找到游戏。
+
+CloudRedirect 同步游戏存档后，游戏会显示在这里。</value>
+  </data>
+  <data name="Snapshots_NoMatch" xml:space="preserve">
+    <value>没有与“{0}”匹配的游戏</value>
+  </data>
+  <data name="Snapshots_KeepTitle" xml:space="preserve">
+    <value>每个游戏保留的快照数</value>
+  </data>
+  <data name="Snapshots_KeepDescription" xml:space="preserve">
+    <value>每个游戏保留多少份自动快照；最旧的会先被删除。设为 0 将关闭自动快照。手动快照和“恢复前”快照永远不会被自动删除。重启 Steam 后生效。</value>
+  </data>
+  <data name="Snapshots_KeepSaveFailed" xml:space="preserve">
+    <value>无法保存设置：{0}</value>
+  </data>
+  <data name="Snapshots_LoadFailed" xml:space="preserve">
+    <value>无法加载快照：{0}</value>
+  </data>
+  <data name="Snapshots_SteamNotFound" xml:space="preserve">
+    <value>未找到 Steam。请先在“设置向导”中设置 Steam 文件夹。</value>
+  </data>
+  <data name="Snapshots_AppName" xml:space="preserve">
+    <value>App {0}</value>
+  </data>
+  <data name="Snapshots_AppIdLabel" xml:space="preserve">
+    <value>ID：{0}</value>
+  </data>
+  <data name="Snapshots_AccountLabel" xml:space="preserve">
+    <value>账户 {0}</value>
+  </data>
+  <data name="Snapshots_GamesOne" xml:space="preserve">
+    <value>1 个游戏</value>
+  </data>
+  <data name="Snapshots_GamesMany" xml:space="preserve">
+    <value>{0} 个游戏</value>
+  </data>
+  <data name="Snapshots_CountOne" xml:space="preserve">
+    <value>1 份快照</value>
+  </data>
+  <data name="Snapshots_CountMany" xml:space="preserve">
+    <value>{0} 份快照</value>
+  </data>
+  <data name="Snapshots_FilesOne" xml:space="preserve">
+    <value>1 个文件</value>
+  </data>
+  <data name="Snapshots_FilesMany" xml:space="preserve">
+    <value>{0} 个文件</value>
+  </data>
+  <data name="Snapshots_NoneYet" xml:space="preserve">
+    <value>暂无快照</value>
+  </data>
+  <data name="Snapshots_Latest" xml:space="preserve">
+    <value>最新 {0}</value>
+  </data>
+  <data name="Snapshots_OnDisk" xml:space="preserve">
+    <value>占用 {0}</value>
+  </data>
+  <data name="Snapshots_ChangeNumber" xml:space="preserve">
+    <value>变更号 #{0}</value>
+  </data>
+  <data name="Snapshots_FromMachine" xml:space="preserve">
+    <value>来自 {0}</value>
+  </data>
+  <data name="Snapshots_ShowFiles" xml:space="preserve">
+    <value>显示文件（{0}）</value>
+  </data>
+  <data name="Snapshots_HideFiles" xml:space="preserve">
+    <value>隐藏文件（{0}）</value>
+  </data>
+  <data name="Snapshots_KindAuto" xml:space="preserve">
+    <value>自动</value>
+  </data>
+  <data name="Snapshots_KindCloud" xml:space="preserve">
+    <value>其他设备</value>
+  </data>
+  <data name="Snapshots_KindManual" xml:space="preserve">
+    <value>手动</value>
+  </data>
+  <data name="Snapshots_KindPreRestore" xml:space="preserve">
+    <value>恢复前</value>
+  </data>
+  <data name="Snapshots_KindSnapshot" xml:space="preserve">
+    <value>快照</value>
+  </data>
+  <data name="Snapshots_UnknownDate" xml:space="preserve">
+    <value>未知日期</value>
+  </data>
+  <data name="Snapshots_Cancel" xml:space="preserve">
+    <value>取消</value>
+  </data>
+  <data name="Snapshots_NowTitle" xml:space="preserve">
+    <value>立即创建快照</value>
+  </data>
+  <data name="Snapshots_NowPrompt" xml:space="preserve">
+    <value>为“{0}”的当前存档创建快照？</value>
+  </data>
+  <data name="Snapshots_NowNote" xml:space="preserve">
+    <value>手动快照永远不会被自动删除。</value>
+  </data>
+  <data name="Snapshots_NowLabelPlaceholder" xml:space="preserve">
+    <value>标签（可选），例如：最终 Boss 之前</value>
+  </data>
+  <data name="Snapshots_NowConfirm" xml:space="preserve">
+    <value>创建快照</value>
+  </data>
+  <data name="Snapshots_Taking" xml:space="preserve">
+    <value>正在创建快照...</value>
+  </data>
+  <data name="Snapshots_Taken" xml:space="preserve">
+    <value>快照已创建。</value>
+  </data>
+  <data name="Snapshots_Duplicate" xml:space="preserve">
+    <value>当前存档与最新快照相同，因此无需创建新快照。</value>
+  </data>
+  <data name="Snapshots_DeleteTitle" xml:space="preserve">
+    <value>删除快照</value>
+  </data>
+  <data name="Snapshots_DeletePrompt" xml:space="preserve">
+    <value>永久删除此快照？</value>
+  </data>
+  <data name="Snapshots_DeletePreRestoreWarning" xml:space="preserve">
+    <value>这是恢复之前的存档。删除后将无法撤销那次恢复。</value>
+  </data>
+  <data name="Snapshots_DeleteCannotUndo" xml:space="preserve">
+    <value>此操作无法撤销。</value>
+  </data>
+  <data name="Snapshots_DeleteButton" xml:space="preserve">
+    <value>删除</value>
+  </data>
+  <data name="Snapshots_DeleteCountdown" xml:space="preserve">
+    <value>删除（{0}）</value>
+  </data>
+  <data name="Snapshots_Deleting" xml:space="preserve">
+    <value>正在删除...</value>
+  </data>
+  <data name="Snapshots_Deleted" xml:space="preserve">
+    <value>快照已删除。</value>
+  </data>
+  <data name="Snapshots_RestoreTitle" xml:space="preserve">
+    <value>恢复快照</value>
+  </data>
+  <data name="Snapshots_Checking" xml:space="preserve">
+    <value>正在检查此次恢复会更改哪些内容...</value>
+  </data>
+  <data name="Snapshots_PreviewFailed" xml:space="preserve">
+    <value>无法准备恢复：{0}</value>
+  </data>
+  <data name="Snapshots_SteamRunning" xml:space="preserve">
+    <value>Steam 正在运行。请完全退出 Steam（Steam &gt; 退出）后重试。</value>
+  </data>
+  <data name="Snapshots_CheckAgain" xml:space="preserve">
+    <value>重新检查</value>
+  </data>
+  <data name="Snapshots_RestorePrompt" xml:space="preserve">
+    <value>将“{0}”恢复为 {1} 的存档？</value>
+  </data>
+  <data name="Snapshots_RestoreChanges" xml:space="preserve">
+    <value>{0}：与当前存档相比，恢复 {1} 个、替换 {2} 个、删除 {3} 个。</value>
+  </data>
+  <data name="Snapshots_RestoreUndoNote" xml:space="preserve">
+    <value>CloudRedirect 会先将当前的本地存档和云存档保存为“恢复前”快照，方便你撤销此操作。</value>
+  </data>
+  <data name="Snapshots_RestoreSteamNote" xml:space="preserve">
+    <value>Steam 必须完全关闭。恢复后，启动 Steam 并运行游戏：Steam 会下载恢复后的存档。如果 Steam 提示同步冲突，请选择云端存档。</value>
+  </data>
+  <data name="Snapshots_RestoreLocalOnly" xml:space="preserve">
+    <value>存档仅在此设备上恢复。</value>
+  </data>
+  <data name="Snapshots_RestoreOtherDevices" xml:space="preserve">
+    <value>请在其他设备上关闭游戏；它们下次启动游戏时会获得恢复后的存档。</value>
+  </data>
+  <data name="Snapshots_SessionElsewhere" xml:space="preserve">
+    <value>游戏可能仍在另一台设备上运行。请先在那台设备上关闭游戏再恢复。</value>
+  </data>
+  <data name="Snapshots_RestoreButton" xml:space="preserve">
+    <value>恢复</value>
+  </data>
+  <data name="Snapshots_Restoring" xml:space="preserve">
+    <value>正在恢复... 完成前请保持 CloudRedirect 打开。</value>
+  </data>
+  <data name="Snapshots_RestoreDone" xml:space="preserve">
+    <value>恢复完成。</value>
+  </data>
+  <data name="Snapshots_RestoreDoneNext" xml:space="preserve">
+    <value>启动 Steam 并运行游戏：Steam 会下载恢复后的存档。如果 Steam 提示同步冲突，请选择云端存档。</value>
+  </data>
+  <data name="Snapshots_RestoreUndoKept" xml:space="preserve">
+    <value>你之前的存档已保存为“恢复前”快照，可以撤销此操作。</value>
+  </data>
+  <data name="Snapshots_RestoreFailed" xml:space="preserve">
+    <value>恢复失败：{0}</value>
+  </data>
+  <data name="Snapshots_RestoreFailedKept" xml:space="preserve">
+    <value>你当前的存档已保存为“恢复前”快照。</value>
+  </data>
+  <data name="Snapshots_CloseGuardTitle" xml:space="preserve">
+    <value>正在恢复</value>
+  </data>
+  <data name="Snapshots_CloseGuardMessage" xml:space="preserve">
+    <value>恢复仍在进行中。现在关闭 CloudRedirect 不会中止恢复，但你将无法看到恢复是否成功。请等待完成。</value>
+  </data>
+  <data name="Snapshots_CloseAnyway" xml:space="preserve">
+    <value>仍然关闭</value>
+  </data>
+  <data name="Snapshots_KeepWaiting" xml:space="preserve">
+    <value>继续等待</value>
+  </data>
+  <data name="Snapshots_InvalidSnapshot" xml:space="preserve">
+    <value>快照无效。</value>
+  </data>
+  <data name="Snapshots_CliMissing" xml:space="preserve">
+    <value>此版本中没有可用的 CloudRedirect CLI。</value>
+  </data>
+  <data name="Snapshots_CliLaunchFailed" xml:space="preserve">
+    <value>无法启动 CloudRedirect CLI：{0}</value>
+  </data>
+  <data name="Snapshots_TimedOut" xml:space="preserve">
+    <value>{0} 秒后超时。请重试。</value>
+  </data>
+  <data name="Snapshots_Cancelled" xml:space="preserve">
+    <value>已取消。</value>
+  </data>
+  <data name="Snapshots_CommandFailed" xml:space="preserve">
+    <value>快照命令失败（退出代码 {0}）。</value>
+  </data>
+  <data name="Snapshots_NotSupported" xml:space="preserve">
+    <value>此 CloudRedirect 版本不支持快照。请更新 CloudRedirect。</value>
+  </data>
+  <data name="Snapshots_Unreadable" xml:space="preserve">
+    <value>CloudRedirect CLI 返回了无法读取的响应。</value>
+  </data>
 </root>
 
 

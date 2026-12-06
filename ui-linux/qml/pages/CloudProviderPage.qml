@@ -11,6 +11,7 @@ Page {
         { value: "folder", name: "Custom Folder", desc: "Sync to a network share or other local path." },
         { value: "gdrive", name: "Google Drive", desc: "Sync saves to your Google Drive account." },
         { value: "onedrive", name: "OneDrive", desc: "Sync saves to your Microsoft OneDrive account." },
+        { value: "pcloud", name: "pCloud", desc: "Sync saves to your pCloud account (US or EU region)." },
         { value: "r2", name: "Cloudflare R2", desc: "Sync saves to a Cloudflare R2 bucket (S3-compatible)." },
         { value: "s3", name: "S3 Compatible", desc: "Sync saves to any S3-compatible service (AWS S3, MinIO, Backblaze B2, Wasabi, self-hosted)." }
     ]
@@ -23,12 +24,14 @@ Page {
     // Track auth state locally so bindings update when settingsChanged fires
     property bool gdriveAuth: backend ? backend.isProviderAuthenticated("gdrive") : false
     property bool onedriveAuth: backend ? backend.isProviderAuthenticated("onedrive") : false
+    property bool pcloudAuth: backend ? backend.isProviderAuthenticated("pcloud") : false
     property bool r2Auth: backend ? backend.isProviderAuthenticated("r2") : false
     property bool s3Auth: backend ? backend.isProviderAuthenticated("s3") : false
     
     function refreshAuthState() {
         gdriveAuth = backend ? backend.isProviderAuthenticated("gdrive") : false
         onedriveAuth = backend ? backend.isProviderAuthenticated("onedrive") : false
+        pcloudAuth = backend ? backend.isProviderAuthenticated("pcloud") : false
         r2Auth = backend ? backend.isProviderAuthenticated("r2") : false
         s3Auth = backend ? backend.isProviderAuthenticated("s3") : false
     }
@@ -234,6 +237,7 @@ Page {
                             }
                             if (provider.value === "gdrive" && gdriveAuth) return "Authenticated"
                             if (provider.value === "onedrive" && onedriveAuth) return "Authenticated"
+                            if (provider.value === "pcloud" && pcloudAuth) return "Authenticated"
                             if (provider.value === "r2") return r2Auth ? "Credentials saved" : "No credentials saved"
                             if (provider.value === "s3") return s3Auth ? "Credentials saved" : "No credentials saved"
                             return "Not authenticated"
@@ -536,6 +540,19 @@ Page {
                     if (backend && oauth) {
                         let tokenPath = backend.providerPath || backend.defaultTokenPath("onedrive")
                         oauth.startAuth("onedrive", tokenPath)
+                    }
+                }
+            }
+
+            Button {
+                visible: currentProvider().value === "pcloud"
+                Layout.leftMargin: 20
+                text: pcloudAuth ? "Re-authenticate" : "Sign in with pCloud"
+                highlighted: !pcloudAuth
+                onClicked: {
+                    if (backend && oauth) {
+                        let tokenPath = backend.providerPath || backend.defaultTokenPath("pcloud")
+                        oauth.startAuth("pcloud", tokenPath)
                     }
                 }
             }

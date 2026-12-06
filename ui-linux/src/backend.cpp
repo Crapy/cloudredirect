@@ -1,6 +1,8 @@
 #include "backend.h"
 #include "utils.h"
 #include "deployment_utils.h"
+#include "release_update.h"
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -28,10 +30,6 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cerrno>
-
-#ifndef CR_PRIVATE_BUILD
-#define CR_PRIVATE_BUILD 1
-#endif
 
 // Defined below; used by loadConfig() before its definition.
 static bool r2CredentialsValid(const QString &path);
@@ -77,20 +75,6 @@ static bool isPathWithin(const QString &root, const QString &path)
 
 // Internal Steam app IDs that should not be shown in the UI
 static const QSet<uint> kHiddenAppIds = { 7, 760, 2371090 };
-
-static QString flatpakRepoDescriptorPath()
-{
-    return "/app/share/cloud_redirect/cloudredirect.flatpakrepo";
-}
-
-static bool flatpakRepoDescriptorHasGpgKey()
-{
-    QFile f(flatpakRepoDescriptorPath());
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
-        return false;
-    QString repo = f.readAll();
-    return repo.contains(QRegularExpression("^GPGKey=\\S", QRegularExpression::MultilineOption));
-}
 
 Backend::Backend(QObject *parent)
     : QObject(parent), m_nam(new QNetworkAccessManager(this))
@@ -338,7 +322,7 @@ void Backend::loadConfig()
         m_notificationsEnabled ? "true" : "false");
 
     m_providerAuthenticated = false;
-    if (m_providerName == "gdrive" || m_providerName == "onedrive") {
+    if (m_providerName == "gdrive" || m_providerName == "onedrive" || m_providerName == "pcloud") {
         QString tokenPath = defaultTokenPath(m_providerName);
         if (QFile::exists(tokenPath)) {
             m_providerAuthenticated = true;
@@ -966,8 +950,8 @@ void Backend::fetchRemoteApps()
         return;
     }
 
-    // R2/S3: use CLI scan-all to list remote apps.
-    if (m_providerName == "r2" || m_providerName == "s3") {
+    // R2/S3/pCloud: use CLI scan-all to list remote apps.
+    if (m_providerName == "r2" || m_providerName == "s3" || m_providerName == "pcloud") {
         fetchCliRemoteApps(m_providerName);
         return;
     }
@@ -1253,6 +1237,11 @@ void Backend::fetchOneDriveApps(const QString &token)
 
 void Backend::deleteCloudAppData(uint appId)
 {
+    if (m_providerName == "pcloud" || m_providerName == "r2" || m_providerName == "s3") {
+        deleteCliAppData(m_providerName, appId);
+        return;
+    }
+
     QString token = readAccessToken();
     if (token.isEmpty()) return;
 
@@ -1261,6 +1250,54 @@ void Backend::deleteCloudAppData(uint appId)
     } else if (m_providerName == "onedrive") {
         deleteOneDriveAppData(appId, token);
     }
+}
+
+void Backend::deleteCliAppData(const QString &provider, uint appId)
+{
+    if (m_accountId.isEmpty()) {
+        fprintf(stderr, "[Backend] No Steam account; cloud copy of app %u not deleted\n", appId);
+        return;
+    }
+    QString cli = cliExecutablePath();
+    if (cli.isEmpty()) {
+        fprintf(stderr, "[Backend] CLI not found; cloud copy of app %u not deleted\n", appId);
+        return;
+    }
+
+    auto *proc = new QProcess(this);
+    proc->setProcessChannelMode(QProcess::SeparateChannels);
+
+    connect(proc, &QProcess::errorOccurred, this, [proc, appId](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart) return;   // finished() reports the rest
+        fprintf(stderr, "[Backend] CLI delete-remote-app failed to launch for app %u: %s\n",
+                appId, proc->errorString().toUtf8().constData());
+        proc->deleteLater();
+    });
+
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [proc, appId, provider](int exitCode, QProcess::ExitStatus) {
+        const QByteArray out = proc->readAllStandardOutput();
+        proc->deleteLater();
+
+        QJsonObject root = QJsonDocument::fromJson(out).object();
+        if (root.value("success").toBool()) {
+            fprintf(stderr, "[Backend] Deleted %d cloud file(s) of app %u from %s\n",
+                    root.value("deleted").toInt(), appId, provider.toUtf8().constData());
+        } else {
+            QString why = root.value("error").toString();
+            if (why.isEmpty())
+                why = QString("%1 file(s) not deleted, exit %2")
+                          .arg(root.value("failed").toInt()).arg(exitCode);
+            fprintf(stderr, "[Backend] Failed to delete cloud copy of app %u from %s: %s\n",
+                    appId, provider.toUtf8().constData(), why.toUtf8().constData());
+        }
+    });
+
+    QString program;
+    QStringList args;
+    cliLaunch(cli, {"delete-remote-app", provider, m_accountId, QString::number(appId)},
+              program, args);
+    proc->start(program, args);
 }
 
 void Backend::deleteGoogleDriveAppData(uint appId, const QString &token)
@@ -1962,154 +1999,210 @@ bool Backend::saveS3Credentials(const QString &accessKeyId,
     return true;
 }
 
-bool Backend::shouldOfferAutoUpdates() const
+// ── Self-update ─────────────────────────────────────────────────────────
+//
+// The app updates from this project's GitHub releases: the newest release
+// newer than this build with a cloudredirect-X.Y.Z.flatpak asset (see
+// release_update.h). The bundle is downloaded into the app's cache (the same
+// path on the host), checked against its .sha256 asset when the release has
+// one, and installed on the host with flatpak install --bundle, which upgrades
+// the installed app in place and keeps its data.
+
+static QNetworkRequest updateRequest(const QUrl &url)
 {
-    if (CR_PRIVATE_BUILD) return false;
-    // Only relevant inside a Flatpak
-    if (!QFile::exists("/.flatpak-info"))
-        return false;
-
-    if (!flatpakRepoDescriptorHasGpgKey())
-        return false;
-
-    // Check if user already dismissed
-    QString configPath = crConfigDir() + "/config.json";
-    QFile f(configPath);
-    if (f.open(QIODevice::ReadOnly)) {
-        QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
-        f.close();
-        if (doc.isObject() && doc.object().value("auto_update_prompted").toBool())
-            return false;
-    }
-
-    // Check if a repo is already configured for this app
-    QProcess proc;
-    proc.start("flatpak-spawn", {"--host", "flatpak", "remote-list", "--user", "--columns=name,url"});
-    proc.waitForFinished(5000);
-    QString output = proc.readAllStandardOutput();
-    if (output.contains("cloudredirect") || output.contains("CloudRedirect-Unified"))
-        return false;
-
-    return true;
-}
-
-void Backend::enableAutoUpdates()
-{
-    if (CR_PRIVATE_BUILD) return;
-    QString repoFile = flatpakRepoDescriptorPath();
-    if (!QFile::exists(repoFile)) {
-        fprintf(stderr, "[Backend] Flatpak repo descriptor missing; not adding update remote\n");
-        dismissAutoUpdatePrompt();
-        return;
-    }
-    if (!flatpakRepoDescriptorHasGpgKey()) {
-        fprintf(stderr, "[Backend] Flatpak repo descriptor has no GPG key; not adding update remote\n");
-        dismissAutoUpdatePrompt();
-        return;
-    }
-
-    // Use the hosted .flatpakrepo URL; the local file is inside the sandbox
-    // and inaccessible to the host flatpak process via flatpak-spawn.
-    QString repoUrl = "https://crghofficial.github.io/cloudredirect/cloudredirect.flatpakrepo";
-
-    QProcess proc;
-    proc.start("flatpak-spawn", {"--host", "flatpak", "remote-add", "--user", "--if-not-exists", "cloudredirect", repoUrl});
-    proc.waitForFinished(15000);
-
-    if (proc.exitCode() == 0) {
-        fprintf(stderr, "[Backend] Added cloudredirect Flatpak remote\n");
-    } else {
-        fprintf(stderr, "[Backend] Failed to add remote: %s\n",
-                proc.readAllStandardError().constData());
-    }
-
-    dismissAutoUpdatePrompt();
-}
-
-void Backend::dismissAutoUpdatePrompt()
-{
-    // Set flag in config
-    QString configPath = crConfigDir() + "/config.json";
-    QJsonObject obj;
-
-    QFile f(configPath);
-    if (f.open(QIODevice::ReadOnly)) {
-        QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
-        f.close();
-        if (doc.isObject()) obj = doc.object();
-    }
-
-    obj["auto_update_prompted"] = true;
-
-    QDir().mkpath(crConfigDir());
-    QString tempPath = configPath + ".tmp";
-    QFile tmp(tempPath);
-    if (tmp.open(QIODevice::WriteOnly)) {
-        tmp.write(QJsonDocument(obj).toJson());
-        tmp.close();
-        if (!QFile::rename(tempPath, configPath)) {
-            QFile::remove(configPath);
-            QFile::rename(tempPath, configPath);
-        }
-    }
-}
-
-static QString runFlatpakHostCommand(const QStringList &args, int timeoutMs = 15000)
-{
-    QProcess proc;
-    if (QFile::exists("/.flatpak-info")) {
-        proc.start("flatpak-spawn", QStringList{"--host", "flatpak"} + args);
-    } else {
-        proc.start("flatpak", args);
-    }
-    proc.waitForFinished(timeoutMs);
-    return proc.readAllStandardOutput();
+    QNetworkRequest req(url);
+    req.setRawHeader("User-Agent", QByteArray("CloudRedirect-Linux/") + CR_VERSION);
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                     QNetworkRequest::NoLessSafeRedirectPolicy);
+    // Abort when no data moves for this long (not a cap on the whole download).
+    req.setTransferTimeout(60000);
+    return req;
 }
 
 void Backend::checkForFlatpakUpdate()
 {
-    if (CR_PRIVATE_BUILD) return;
-    // Only relevant inside or alongside a Flatpak install
-    QString remotes = runFlatpakHostCommand({"remote-list", "--user", "--columns=name"});
-    if (!remotes.contains("cloudredirect"))
-        return;
-
-    // Get remote version and compare against running version
-    QString info = runFlatpakHostCommand({"remote-info", "--user", "cloudredirect", "org.cloudredirect.CloudRedirect"});
-    QString remoteVersion;
-    for (const QString &line : info.split('\n')) {
-        if (line.trimmed().startsWith("Version:")) {
-            remoteVersion = line.mid(line.indexOf(':') + 1).trimmed();
-            break;
+    QNetworkRequest req = updateRequest(
+        QUrl(QString::fromLatin1(ReleaseUpdate::kReleasesApi) + "?per_page=30"));
+    req.setRawHeader("Accept", "application/vnd.github+json");
+    req.setTransferTimeout(15000);
+    QNetworkReply *reply = m_nam->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) {
+            fprintf(stderr, "[Update] Release check failed: %s\n",
+                    reply->errorString().toUtf8().constData());
+            return;
         }
-    }
-
-    if (remoteVersion.isEmpty())
-        return;
-
-    // Compare versions: only notify if remote is strictly newer
-    QString current = QCoreApplication::applicationVersion();
-    const QList<int> rv = DeploymentUtils::releaseVersion(remoteVersion);
-    const QList<int> cv = DeploymentUtils::releaseVersion(current);
-    if (rv.size() != 3 || cv.size() != 3) return;
-    bool remoteNewer = false;
-    for (int i = 0; i < 3; ++i) {
-        if (rv[i] > cv[i]) { remoteNewer = true; break; }
-        if (rv[i] < cv[i]) break;
-    }
-
-    if (remoteNewer)
+        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+        if (!doc.isArray()) {
+            fprintf(stderr, "[Update] Release check: unexpected response\n");
+            return;
+        }
+        const ReleaseUpdate::Release release =
+            ReleaseUpdate::pickUpdate(doc.array(), QCoreApplication::applicationVersion());
+        if (!release.valid()) {
+            fprintf(stderr, "[Update] No newer release than %s\n",
+                    QCoreApplication::applicationVersion().toUtf8().constData());
+            return;
+        }
+        m_updateVersion = release.version;
+        m_updateBundleName = release.bundleName;
+        m_updateBundleUrl = release.bundleUrl;
+        m_updateShaUrl = release.sha256Url;
+        fprintf(stderr, "[Update] %s is available (%s%s)\n",
+                release.version.toUtf8().constData(), release.bundleName.toUtf8().constData(),
+                release.sha256Url.isEmpty() ? ", no checksum" : "");
         emit flatpakUpdateAvailable();
+    });
 }
 
 void Backend::applyFlatpakUpdate()
 {
-    if (CR_PRIVATE_BUILD) {
-        emit flatpakUpdateCompleted(false);
+    if (m_updateRunning) return;
+    if (m_updateBundleUrl.isEmpty()) {
+        finishUpdate(false, "No update was found. Restart CloudRedirect to check again.");
         return;
     }
-    QString output = runFlatpakHostCommand({"update", "--user", "-y", "org.cloudredirect.CloudRedirect"}, 120000);
-    bool ok = (output.contains("org.cloudredirect.CloudRedirect") && !output.contains("error:"));
+    m_updateRunning = true;
+    m_updateError.clear();
+    fprintf(stderr, "[Update] Installing %s\n", m_updateVersion.toUtf8().constData());
+
+    if (m_updateShaUrl.isEmpty()) {
+        downloadUpdateBundle(QString());
+        return;
+    }
+    QNetworkReply *reply = m_nam->get(updateRequest(QUrl(m_updateShaUrl)));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) {
+            finishUpdate(false, "Could not download the update's checksum: " + reply->errorString());
+            return;
+        }
+        const QString sha = ReleaseUpdate::parseSha256(reply->read(4096));
+        if (sha.isEmpty()) {
+            finishUpdate(false, "The update's checksum file is not valid.");
+            return;
+        }
+        downloadUpdateBundle(sha);
+    });
+}
+
+QString Backend::availableUpdateVersion() const { return m_updateVersion; }
+QString Backend::lastUpdateError() const { return m_updateError; }
+
+void Backend::downloadUpdateBundle(const QString &expectedSha256)
+{
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/updates";
+    QDir(dir).removeRecursively();  // drop any earlier, partial or installed bundle
+    if (!QDir().mkpath(dir)) {
+        finishUpdate(false, "Could not create " + dir);
+        return;
+    }
+    const QString finalPath = dir + "/" + m_updateBundleName;
+    auto file = std::make_shared<QFile>(finalPath + ".part");
+    if (!file->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        finishUpdate(false, "Could not write " + file->fileName());
+        return;
+    }
+    auto hash = std::make_shared<QCryptographicHash>(QCryptographicHash::Sha256);
+    auto failedWrite = std::make_shared<bool>(false);
+    constexpr qint64 kMaxBundleBytes = qint64(1) << 30;  // 1 GiB
+
+    QNetworkReply *reply = m_nam->get(updateRequest(QUrl(m_updateBundleUrl)));
+    connect(reply, &QNetworkReply::readyRead, this, [reply, file, hash, failedWrite]() {
+        const QByteArray chunk = reply->readAll();
+        hash->addData(chunk);
+        if (file->write(chunk) != chunk.size() || file->size() > kMaxBundleBytes) {
+            *failedWrite = true;
+            reply->abort();
+        }
+    });
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, file, hash, failedWrite, finalPath, expectedSha256]() {
+        reply->deleteLater();
+        const QByteArray rest = reply->readAll();
+        hash->addData(rest);
+        if (!*failedWrite && file->write(rest) != rest.size()) *failedWrite = true;
+        file->close();
+        if (*failedWrite) {
+            file->remove();
+            finishUpdate(false, "Could not save the update (disk full or too large).");
+            return;
+        }
+        if (reply->error() != QNetworkReply::NoError) {
+            file->remove();
+            finishUpdate(false, "Could not download the update: " + reply->errorString());
+            return;
+        }
+        const QString actual = QString::fromLatin1(hash->result().toHex());
+        if (!expectedSha256.isEmpty() && actual != expectedSha256) {
+            file->remove();
+            finishUpdate(false, "The downloaded update does not match its checksum.");
+            return;
+        }
+        QFile::remove(finalPath);
+        if (!file->rename(finalPath)) {
+            file->remove();
+            finishUpdate(false, "Could not save the update.");
+            return;
+        }
+        fprintf(stderr, "[Update] Downloaded %s (sha256 %s)\n",
+                finalPath.toUtf8().constData(), actual.toUtf8().constData());
+        installUpdateBundle(finalPath);
+    });
+}
+
+void Backend::installUpdateBundle(const QString &path, bool reinstall)
+{
+    // A bundle of a different build upgrades the installed app in place (and
+    // keeps its data). --reinstall is the fallback for an app flatpak considers
+    // installed from elsewhere (such as another remote); it refuses an
+    // identical build.
+    QStringList args = {"install", "--user", "-y"};
+    if (reinstall) args << "--reinstall";
+    args << "--bundle" << path;
+    QString program = "flatpak";
+    if (QFile::exists("/.flatpak-info")) {
+        program = "flatpak-spawn";
+        args = QStringList{"--host", "flatpak"} + args;
+    }
+    auto *proc = new QProcess(this);
+    proc->setProcessChannelMode(QProcess::MergedChannels);
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart) return;  // the others are followed by finished()
+        proc->deleteLater();
+        finishUpdate(false, "Could not run flatpak: " + proc->errorString());
+    });
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, proc, path, reinstall](int exitCode, QProcess::ExitStatus status) {
+        proc->deleteLater();
+        const QString output = QString::fromUtf8(proc->readAll()).trimmed();
+        fprintf(stderr, "[Update] flatpak install%s exit %d:\n%s\n",
+                reinstall ? " --reinstall" : "", exitCode, output.toUtf8().constData());
+        if (status == QProcess::NormalExit && exitCode != 0 && !reinstall &&
+            output.contains("already installed", Qt::CaseInsensitive) &&
+            !output.contains("This version", Qt::CaseInsensitive)) {
+            installUpdateBundle(path, /*reinstall=*/true);
+            return;
+        }
+        if (status != QProcess::NormalExit || exitCode != 0) {
+            QString detail = output.section('\n', -1).trimmed();
+            finishUpdate(false, detail.isEmpty()
+                ? QString("flatpak install failed (exit code %1).").arg(exitCode)
+                : "flatpak install failed: " + detail);
+            return;
+        }
+        QFile::remove(path);
+        finishUpdate(true, QString());
+    });
+    proc->start(program, args);
+}
+
+void Backend::finishUpdate(bool ok, const QString &error)
+{
+    m_updateRunning = false;
+    m_updateError = ok ? QString() : error;
+    if (!ok) fprintf(stderr, "[Update] Failed: %s\n", error.toUtf8().constData());
     emit flatpakUpdateCompleted(ok);
 }
 
@@ -2119,6 +2212,7 @@ QString Backend::providerLabel(const QString &provider) const
 {
     if (provider == "gdrive")   return "Google Drive";
     if (provider == "onedrive") return "OneDrive";
+    if (provider == "pcloud")   return "pCloud";
     if (provider == "r2")       return "Cloudflare R2";
     if (provider == "s3")       return "S3 Compatible";
     if (provider == "folder")   return "Custom Folder";

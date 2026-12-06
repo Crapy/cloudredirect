@@ -16,6 +16,7 @@
 #include <QDebug>
 #include <QPointer>
 #include <QTimer>
+#include <QRegularExpression>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -35,6 +36,21 @@ static const char* ONEDRIVE_CLIENT_SECRET = "qtyfaBBYA403=unZUP40~_#";
 static const char* ONEDRIVE_TOKEN_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
 static const char* ONEDRIVE_AUTH_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
 static const char* ONEDRIVE_SCOPE = "Files.ReadWrite offline_access";
+
+// pCloud (rclone's public app, registered for http://localhost:53682/ like
+// OneDrive's). Its access token never expires and comes with no refresh token.
+// The callback names the API host of the account's region (api.pcloud.com US,
+// eapi.pcloud.com EU); the token exchange and every later call go to that host.
+static const char* PCLOUD_CLIENT_ID = "DnONSzyJXpm";
+static const char* PCLOUD_CLIENT_SECRET = "RUqH9GooHqkC4IFkifsD1haRu9fy";
+static const char* PCLOUD_AUTH_URL = "https://my.pcloud.com/oauth2/authorize";
+static const char* PCLOUD_DEFAULT_HOST = "api.pcloud.com";
+
+static bool isPCloudHost(const QString& host) {
+    static const QRegularExpression re(
+        QStringLiteral("^([a-z0-9]([a-z0-9-]*[a-z0-9])?\\.)+pcloud\\.com$"));
+    return re.match(host).hasMatch();
+}
 
 // ── libsecret runtime binding (optional, no compile-time dependency) ────
 
@@ -165,17 +181,18 @@ void OAuthService::startAuth(const QString &provider, const QString &tokenPath)
 
     m_provider = provider;
     m_tokenPath = tokenPath;
+    m_callbackHostname.clear();
 
     // Generate PKCE values (used for Google Drive)
     m_state = generateRandomString(32);
     m_codeVerifier = generateRandomString(64);
     QString codeChallenge = computeCodeChallenge(m_codeVerifier);
 
-    // OneDrive uses rclone's fixed port 53682, Google Drive uses dynamic port
+    // OneDrive and pCloud use rclone's fixed port 53682, Google Drive uses dynamic port
     m_server = new QTcpServer(this);
     
-    if (provider == "onedrive") {
-        // rclone's Azure AD app only has http://localhost:53682/ registered
+    if (provider == "onedrive" || provider == "pcloud") {
+        // rclone's Azure AD and pCloud apps only have http://localhost:53682/ registered
         if (!m_server->listen(QHostAddress::LocalHost, 53682)) {
             emit authFailed(provider, "Failed to start local HTTP server on port 53682: " + m_server->errorString());
             delete m_server;
@@ -233,6 +250,12 @@ void OAuthService::startAuth(const QString &provider, const QString &tokenPath)
         params.addQueryItem("state", m_state);
         params.addQueryItem("code_challenge", codeChallenge);
         params.addQueryItem("code_challenge_method", "S256");
+    } else if (provider == "pcloud") {
+        authUrl.setUrl(PCLOUD_AUTH_URL);
+        params.addQueryItem("client_id", PCLOUD_CLIENT_ID);
+        params.addQueryItem("response_type", "code");
+        params.addQueryItem("redirect_uri", m_redirectUri);
+        params.addQueryItem("state", m_state);
     } else {
         emit authFailed(provider, "Unknown provider: " + provider);
         cancel();
@@ -308,6 +331,8 @@ void OAuthService::onNewConnection()
         QString error = query.queryItemValue("error");
 
         bool stateValid = (state == m_state);
+        if (stateValid)
+            m_callbackHostname = query.queryItemValue("hostname").toLower();
         qDebug() << "[OAuth] code present:" << !code.isEmpty()
                  << "state valid:" << stateValid
                  << "error:" << error;
@@ -349,8 +374,21 @@ void OAuthService::exchangeCodeForTokens(const QString &code, int retryCount)
 
     QUrl tokenUrl;
     QUrlQuery body;
+    QString pcloudHost;
 
-    if (m_provider == "gdrive") {
+    if (m_provider == "pcloud") {
+        pcloudHost = m_callbackHostname.isEmpty() ? QString(PCLOUD_DEFAULT_HOST)
+                                                  : m_callbackHostname;
+        if (!isPCloudHost(pcloudHost)) {
+            emit authFailed(m_provider, "pCloud named an unexpected API host: " + pcloudHost);
+            cancel();
+            return;
+        }
+        tokenUrl.setUrl("https://" + pcloudHost + "/oauth2_token");
+        body.addQueryItem("client_id", PCLOUD_CLIENT_ID);
+        body.addQueryItem("client_secret", PCLOUD_CLIENT_SECRET);
+        body.addQueryItem("code", code);
+    } else if (m_provider == "gdrive") {
         tokenUrl.setUrl(GDRIVE_TOKEN_URL);
         body.addQueryItem("code", code);
         body.addQueryItem("client_id", GDRIVE_CLIENT_ID);
@@ -374,7 +412,7 @@ void OAuthService::exchangeCodeForTokens(const QString &code, int retryCount)
 
     QNetworkReply *reply = nam->post(req, body.toString(QUrl::FullyEncoded).replace("%20", "+").toUtf8());
 
-    connect(reply, &QNetworkReply::finished, this, [this, self, reply, nam, code, retryCount]() {
+    connect(reply, &QNetworkReply::finished, this, [this, self, reply, nam, code, retryCount, pcloudHost]() {
         reply->setParent(nullptr);
         reply->deleteLater();
         nam->deleteLater();
@@ -408,19 +446,33 @@ void OAuthService::exchangeCodeForTokens(const QString &code, int retryCount)
         QString accessToken = obj.value("access_token").toString();
         QString refreshToken = obj.value("refresh_token").toString();
         qint64 expiresIn = obj.value("expires_in").toInteger(3600);
-
-        if (refreshToken.isEmpty()) {
-            emit authFailed(m_provider, "No refresh token received. Try revoking access and re-authenticating.");
-            cancel();
-            return;
-        }
+        const bool isPCloud = (m_provider == "pcloud");
 
         // Token JSON format must match what the .so expects
-        qint64 expiresAt = QDateTime::currentSecsSinceEpoch() + expiresIn;
         QJsonObject tokenObj;
-        tokenObj["access_token"] = accessToken;
-        tokenObj["refresh_token"] = refreshToken;
-        tokenObj["expires_at"] = expiresAt;
+        if (isPCloud) {
+            // pCloud reports errors with HTTP 200 and a non-zero "result".
+            int result = obj.value("result").toInt(-1);
+            if (result != 0 || accessToken.isEmpty()) {
+                emit authFailed(m_provider, QString("pCloud token exchange failed (result %1): %2")
+                                    .arg(result).arg(obj.value("error").toString()));
+                cancel();
+                return;
+            }
+            // The token never expires: no refresh_token, no expires_at.
+            tokenObj["access_token"] = accessToken;
+            tokenObj["hostname"] = pcloudHost;
+        } else {
+            if (refreshToken.isEmpty()) {
+                emit authFailed(m_provider, "No refresh token received. Try revoking access and re-authenticating.");
+                cancel();
+                return;
+            }
+            qint64 expiresAt = QDateTime::currentSecsSinceEpoch() + expiresIn;
+            tokenObj["access_token"] = accessToken;
+            tokenObj["refresh_token"] = refreshToken;
+            tokenObj["expires_at"] = expiresAt;
+        }
 
         QJsonDocument tokenDoc(tokenObj);
         QByteArray tokenJson = tokenDoc.toJson(QJsonDocument::Indented);
@@ -466,7 +518,10 @@ void OAuthService::exchangeCodeForTokens(const QString &code, int retryCount)
             }
         }
 
-        emit statusMessage(QString("Tokens saved. Access token expires in %1s (auto-refresh enabled).").arg(expiresIn));
+        if (isPCloud)
+            emit statusMessage(QString("Tokens saved. pCloud API host: %1 (the access token does not expire).").arg(pcloudHost));
+        else
+            emit statusMessage(QString("Tokens saved. Access token expires in %1s (auto-refresh enabled).").arg(expiresIn));
         emit authSucceeded(m_provider);
         cancel(); // stop listener
     });

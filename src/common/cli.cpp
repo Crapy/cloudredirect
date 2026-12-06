@@ -12,6 +12,7 @@
 #include "json.h"
 #include "log.h"
 #include "save_snapshots.h"
+#include "google_drive_provider.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,7 @@
 #include <sstream>
 #include <vector>
 #include <thread>
+#include <chrono>
 #include <atomic>
 #include <algorithm>
 #include <unordered_set>
@@ -588,9 +590,16 @@ std::string CmdDownloadBlob(const std::string& provider, const std::string& acco
     }
 
     std::string content(reinterpret_cast<const char*>(data.data()), data.size());
+    // SHA-1 and size of the exact bytes, for checking binary saves (the content
+    // string can't carry arbitrary bytes through JSON reliably).
+    static const char* kHex = "0123456789abcdef";
+    std::string shaHex;
+    for (uint8_t b : FileUtil::SHA1(data.data(), data.size())) { shaHex += kHex[b >> 4]; shaHex += kHex[b & 15]; }
     return JsonObject({
         {"success", JsonBool(true)},
         {"found", JsonBool(true)},
+        {"sha1", JsonString(shaHex)},
+        {"size", std::to_string(data.size())},
         {"content", JsonString(content)}
     });
 }
@@ -1188,62 +1197,98 @@ int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider) {
     int64_t failed = 0;
     uint64_t totalBytes = 0;
 
-    for (const auto& f : realFiles) {
-        done++;
-
+    enum class Outcome { Migrated, Skipped, Failed };
+    // Copies one file unless the destination already has it.
+    auto copyOne = [&](const ICloudProvider::FileInfo& f, std::string& failMessage,
+                       uint64_t& bytes) -> Outcome {
         auto exists = dst->CheckExists(f.path);
         for (int retry = 0; exists == ICloudProvider::ExistsStatus::Error && retry < 3; retry++) {
             exists = dst->CheckExists(f.path);
         }
-        if (exists == ICloudProvider::ExistsStatus::Exists) {
-            skipped++;
-            emitLine(JsonObject({{"type", JsonString("skip")},
-                                 {"file", JsonString(f.path)},
-                                 {"done", JsonInt(done)},
-                                 {"total", JsonInt(total)},
-                                 {"reason", JsonString("exists")}}));
-            continue;
-        }
+        if (exists == ICloudProvider::ExistsStatus::Exists) return Outcome::Skipped;
         if (exists == ICloudProvider::ExistsStatus::Error) {
-            failed++;
-            emitLine(JsonObject({{"type", JsonString("error")},
-                                 {"file", JsonString(f.path)},
-                                 {"done", JsonInt(done)},
-                                 {"total", JsonInt(total)},
-                                 {"message", JsonString("Existence check failed")}}));
-            continue;
+            failMessage = "Existence check failed";
+            return Outcome::Failed;
         }
-
-        // Download from source.
         std::vector<uint8_t> data;
         if (!src->Download(f.path, data)) {
-            failed++;
-            emitLine(JsonObject({{"type", JsonString("error")},
-                                 {"file", JsonString(f.path)},
-                                 {"done", JsonInt(done)},
-                                 {"total", JsonInt(total)},
-                                 {"message", JsonString("Download failed")}}));
-            continue;
+            failMessage = "Download failed";
+            return Outcome::Failed;
         }
-
-        // Upload to dest.
         if (!dst->Upload(f.path, data.data(), data.size())) {
-            failed++;
+            failMessage = "Upload failed";
+            return Outcome::Failed;
+        }
+        bytes = data.size();
+        return Outcome::Migrated;
+    };
+    auto emitFile = [&](Outcome outcome, const ICloudProvider::FileInfo& f, int64_t doneNow,
+                        const std::string& failMessage, uint64_t bytes) {
+        if (outcome == Outcome::Skipped) {
+            emitLine(JsonObject({{"type", JsonString("skip")},
+                                 {"file", JsonString(f.path)},
+                                 {"done", JsonInt(doneNow)},
+                                 {"total", JsonInt(total)},
+                                 {"reason", JsonString("exists")}}));
+        } else if (outcome == Outcome::Failed) {
             emitLine(JsonObject({{"type", JsonString("error")},
                                  {"file", JsonString(f.path)},
-                                 {"done", JsonInt(done)},
+                                 {"done", JsonInt(doneNow)},
                                  {"total", JsonInt(total)},
-                                 {"message", JsonString("Upload failed")}}));
-            continue;
+                                 {"message", JsonString(failMessage)}}));
+        } else {
+            emitLine(JsonObject({{"type", JsonString("progress")},
+                                 {"file", JsonString(f.path)},
+                                 {"done", JsonInt(doneNow)},
+                                 {"total", JsonInt(total)},
+                                 {"bytes", JsonInt(static_cast<int64_t>(bytes))}}));
         }
+    };
 
-        migrated++;
-        totalBytes += data.size();
-        emitLine(JsonObject({{"type", JsonString("progress")},
-                             {"file", JsonString(f.path)},
-                             {"done", JsonInt(done)},
-                             {"total", JsonInt(total)},
-                             {"bytes", JsonInt(static_cast<int64_t>(data.size()))}}));
+    std::vector<size_t> failedIdx;
+    for (size_t i = 0; i < realFiles.size(); ++i) {
+        done++;
+        std::string failMessage;
+        uint64_t bytes = 0;
+        Outcome outcome = copyOne(realFiles[i], failMessage, bytes);
+        if (outcome == Outcome::Skipped) skipped++;
+        else if (outcome == Outcome::Failed) { failed++; failedIdx.push_back(i); }
+        else { migrated++; totalBytes += bytes; }
+        emitFile(outcome, realFiles[i], done, failMessage, bytes);
+    }
+
+    // A failed file is usually a provider's rate limit (Google Drive rejects
+    // calls for the rest of a minute once its per-minute quota is spent), not
+    // a lasting fault: wait out the window and try those files again. The
+    // "complete" line carries the corrected totals.
+    static constexpr int kRetryPasses = 2;
+    static constexpr int kRetryWaitSeconds = 65;
+    for (int pass = 1; pass <= kRetryPasses && !failedIdx.empty(); ++pass) {
+        emitStatus("retrying",
+                   "Retrying " + std::to_string(failedIdx.size()) + " failed file(s) in " +
+                       std::to_string(kRetryWaitSeconds) + " s (pass " + std::to_string(pass) +
+                       " of " + std::to_string(kRetryPasses) + ")...",
+                   -1, -1, -1);
+        for (int s = 0; s < kRetryWaitSeconds && !CloudProviderStop::Requested(); ++s)
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+
+        std::vector<size_t> stillFailed;
+        for (size_t idx : failedIdx) {
+            std::string failMessage;
+            uint64_t bytes = 0;
+            Outcome outcome = copyOne(realFiles[idx], failMessage, bytes);
+            if (outcome == Outcome::Failed) {
+                stillFailed.push_back(idx);
+                emitStatus("retrying", "Still failing: " + realFiles[idx].path + " (" +
+                                           failMessage + ")", -1, -1, -1);
+                continue;
+            }
+            failed--;
+            if (outcome == Outcome::Skipped) skipped++;
+            else { migrated++; totalBytes += bytes; }
+            emitFile(outcome, realFiles[idx], total, failMessage, bytes);
+        }
+        failedIdx.swap(stillFailed);
     }
 
     src->Shutdown();
@@ -1648,7 +1693,7 @@ static void PrintUsage() {
     fprintf(stderr, "  snapshot-delete <account_id> <app_id> <snapshot_id> <cloud_root>  Delete a save snapshot\n");
     fprintf(stderr, "  snapshot-restore <provider> <account_id> <app_id> <snapshot_id> <cloud_root> [--dry-run]\n");
     fprintf(stderr, "                                                            Make a snapshot the current save (Steam must be closed)\n");
-    fprintf(stderr, "\nProviders: gdrive, onedrive, r2, s3, folder, local\n");
+    fprintf(stderr, "\nProviders: gdrive, onedrive, pcloud, r2, s3, folder, local\n");
 }
 
 int RunCli(int argc, char** argv) {
@@ -1695,6 +1740,21 @@ int RunCli(int argc, char** argv) {
             return 1;
         }
         result = CmdDeleteRemoteApp(argv[3], argv[4], argv[5]);
+    }
+    else if (strcmp(command, "drive-quota-probe") == 0) {
+        // drive-quota-probe <search|get> <max_calls> [file_id]
+        if (argc < 5) {
+            fprintf(stderr, "Error: drive-quota-probe requires <search|get> <max_calls> [file_id]\n");
+            return 1;
+        }
+        auto prov = CreateCloudProvider("gdrive");
+        auto* drive = dynamic_cast<GoogleDriveProvider*>(prov.get());
+        if (!drive || !prov->Init(GetTokenPath("gdrive"))) {
+            result = JsonError("Google Drive provider not available or not signed in");
+        } else {
+            result = drive->ProbeQuota(argv[3], argc >= 6 ? argv[5] : "", atoi(argv[4]));
+            prov->Shutdown();
+        }
     }
     else if (strcmp(command, "list-blobs") == 0) {
         if (argc < 6) {
@@ -1840,6 +1900,15 @@ __declspec(dllexport)
 int CloudRedirect_CliMain(int argc, char** argv) {
 #ifndef _WIN32
     Log::Init();
+#else
+    // The DLL's log is Steam's, held open while Steam runs, so CLI runs log
+    // nowhere by default. Set CLOUDREDIRECT_CLI_LOG to a file path to get
+    // the provider's request log (retries, rate limits) for a CLI run.
+    {
+        wchar_t logPath[1024];
+        DWORD n = GetEnvironmentVariableW(L"CLOUDREDIRECT_CLI_LOG", logPath, 1024);
+        if (n > 0 && n < 1024) Log::Init(FileUtil::WideToUtf8(logPath).c_str());
+    }
 #endif
     if (CloudRedirectCli::IsCliMode(argc, argv)) {
         try {

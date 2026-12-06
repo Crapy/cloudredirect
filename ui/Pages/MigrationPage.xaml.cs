@@ -21,6 +21,7 @@ public partial class MigrationPage : Page
     {
         ("gdrive", "Google Drive"),
         ("onedrive", "OneDrive"),
+        ("pcloud", "pCloud"),
         ("r2", "Cloudflare R2"),
         ("s3", "S3 Compatible"),
     };
@@ -344,6 +345,7 @@ public partial class MigrationPage : Page
         {
             "gdrive"   => "google_tokens.json",
             "onedrive" => "onedrive_tokens.json",
+            "pcloud"   => "pcloud_tokens.json",
             "r2"       => "r2_credentials.json",
             "s3"       => "s3_credentials.json",
             _          => $"{provider}_tokens.json",
@@ -886,6 +888,7 @@ public partial class MigrationPage : Page
     {
         "gdrive" => "Google Drive",
         "onedrive" => "OneDrive",
+        "pcloud" => "pCloud",
         "r2" => "Cloudflare R2",
         "s3" => "S3 Compatible",
         _ => key

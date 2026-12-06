@@ -10,6 +10,7 @@ Page {
     property var providers: [
         { value: "gdrive",   name: "Google Drive" },
         { value: "onedrive", name: "OneDrive" },
+        { value: "pcloud",   name: "pCloud" },
         { value: "r2",       name: "Cloudflare R2" },
         { value: "s3",       name: "S3 Compatible" }
     ]

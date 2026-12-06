@@ -5,10 +5,10 @@ using System.Text.Json;
 
 namespace CloudRedirect.Services.Providers;
 
-/// <summary>Delegates to cloud_redirect_cli.exe for gdrive/onedrive providers.</summary>
+/// <summary>Delegates to cloud_redirect_cli.exe for the cloud providers (gdrive, onedrive, pcloud, r2, s3).</summary>
 internal sealed class CliUiCloudProvider : IUiCloudProvider
 {
-    private readonly string _provider; // "gdrive" or "onedrive"
+    private readonly string _provider; // "gdrive", "onedrive", "pcloud", "r2" or "s3"
     private readonly Action<string>? _log;
 
     public CliUiCloudProvider(string provider, Action<string>? log)
@@ -205,6 +205,17 @@ internal sealed class CliUiCloudProvider : IUiCloudProvider
         {
             return new CloudProviderClient.DeleteBlobsResult(0, blobFilenames.Count, blobFilenames.ToList(), $"Invalid CLI response: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// Real signed bucket request (lists account 0), so bad keys/endpoint fail --
+    /// unlike auth-status, which only parses the credential file. Null = OK.
+    /// </summary>
+    public async Task<string?> TestConnectionAsync(CancellationToken cancel)
+    {
+        var result = await RunCliAsync($"list-remote-app-ids {_provider} 0", cancel);
+        if (result.ExitCode == 0) return null;
+        return TryGetError(result.Output) ?? $"CLI exited with code {result.ExitCode}";
     }
 
     private async Task<(int ExitCode, string Output)> RunCliAsync(string arguments, CancellationToken cancel)

@@ -209,6 +209,7 @@ OneDriveProvider::DownloadFileById(const std::string& itemId) {
     for (int attempt = 0; attempt <= 3; ++attempt) {
         if (attempt > 0) {
             if (CloudProviderStop::Requested()) break;   // shutting down: no backoff
+            if (CloudProviderBudget::WouldExceed(attempt * 1000LL)) break;  // Steam is waiting
             std::this_thread::sleep_for(std::chrono::seconds(attempt));
         }
 

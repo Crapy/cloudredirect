@@ -42,6 +42,11 @@ struct RpcResult {
 // and CompleteBatchRequestInfo have moved to cloud_rpc_utils.h (namespace CloudRpcUtils).
 // Use CloudRpcUtils::ExtractAppId(...) etc.
 
+// Resume a save publish that was cut off (Steam exited, or a rate limit outlasted
+// the retries) as soon as any cloud fetch shows the cloud CN behind the local CN,
+// instead of only inside the game's next changelist. Call once at startup.
+void InstallCatchUpPublishOnFetch();
+
 RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqBody);
 RpcResult HandleLaunchIntent(uint32_t appId, const std::vector<PB::Field>& reqBody);
 RpcResult HandleSuspendSession(uint32_t appId, const std::vector<PB::Field>& reqBody);

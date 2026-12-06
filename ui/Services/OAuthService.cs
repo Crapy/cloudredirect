@@ -58,7 +58,7 @@ internal static class TokenFile
 }
 
 /// <summary>
-/// Handles OAuth2 authorization code flow for Google Drive and OneDrive.
+/// Handles OAuth2 authorization code flow for Google Drive, OneDrive and pCloud.
 /// Opens the user's browser, listens for the callback on localhost, exchanges
 /// the auth code for tokens, and saves them in the format the DLL expects.
 /// </summary>
@@ -82,18 +82,30 @@ public sealed class OAuthService : IDisposable
         "https://login.microsoftonline.com/common/oauth2/v2.0/token";
     private const int OneDrivePort = 53682; // rclone's Azure AD app only has this port registered
 
+    // pCloud (rclone's public app, registered for http://localhost:53682/ like OneDrive's).
+    // pCloud access tokens never expire and come with no refresh token. The callback
+    // names the API host of the account's region (api.pcloud.com US, eapi.pcloud.com EU);
+    // the token exchange and every later call go to that host.
+    private const string PCloudClientId = "DnONSzyJXpm";
+    private const string PCloudClientSecret = "RUqH9GooHqkC4IFkifsD1haRu9fy";
+    private const string PCloudAuthUrl = "https://my.pcloud.com/oauth2/authorize";
+    private const string PCloudDefaultHost = "api.pcloud.com";
+    private static readonly System.Text.RegularExpressions.Regex PCloudHostRe =
+        new(@"^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+pcloud\.com$");
+
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(30) };
     private HttpListener? _listener;
     private CancellationTokenSource? _cts;
     private string? _oauthState;      // CSRF protection
     private string? _codeVerifier;    // PKCE code verifier
     private string? _currentProvider; // Track current provider for state validation
+    private string? _callbackHostname; // pCloud: API host named in the callback
 
     /// <summary>
     /// Run the full OAuth flow for the given provider.
     /// Opens the browser, waits for the callback, exchanges the code, and saves tokens.
     /// </summary>
-    /// <param name="provider">"gdrive" or "onedrive"</param>
+    /// <param name="provider">"gdrive", "onedrive" or "pcloud"</param>
     /// <param name="tokenPath">Where to save the resulting tokens.json</param>
     /// <param name="log">Progress callback</param>
     /// <param name="cancel">Cancellation token</param>
@@ -108,14 +120,16 @@ public sealed class OAuthService : IDisposable
         _currentProvider = provider;
         
         // Find an available port and start the listener
-        // OneDrive uses fixed port 53682 (rclone's Azure AD app requirement)
+        // OneDrive and pCloud use fixed port 53682 (rclone's registered redirect URI)
         // Google Drive uses dynamic port
+        bool rcloneRedirect = provider is "onedrive" or "pcloud";
+        _callbackHostname = null;
         int port = 0;
         string redirectUri;
         _cts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         _listener = new HttpListener();
 
-        if (provider == "onedrive")
+        if (rcloneRedirect)
         {
             port = OneDrivePort;
             redirectUri = $"http://localhost:{port}/";
@@ -179,7 +193,7 @@ public sealed class OAuthService : IDisposable
             }
         }
 
-        string redirectUriFinal = provider == "onedrive" 
+        string redirectUriFinal = rcloneRedirect
             ? $"http://localhost:{port}/" 
             : $"http://localhost:{port}/callback";
 
@@ -193,6 +207,7 @@ public sealed class OAuthService : IDisposable
         {
             "gdrive" => BuildGDriveAuthUrl(redirectUriFinal, _oauthState, codeChallenge),
             "onedrive" => BuildOneDriveAuthUrl(redirectUriFinal, _oauthState, codeChallenge),
+            "pcloud" => BuildPCloudAuthUrl(redirectUriFinal, _oauthState),
             _ => throw new ArgumentException($"Unknown provider: {provider}")
         };
 
@@ -246,6 +261,7 @@ public sealed class OAuthService : IDisposable
             {
                 "gdrive" => await ExchangeGDriveCodeAsync(code, redirectUriFinal, _codeVerifier!, cancel),
                 "onedrive" => await ExchangeOneDriveCodeAsync(code, redirectUriFinal, _codeVerifier!, log, cancel),
+                "pcloud" => await ExchangePCloudCodeAsync(code, _callbackHostname, log, cancel),
                 _ => null
             };
         }
@@ -255,7 +271,15 @@ public sealed class OAuthService : IDisposable
             return false;
         }
 
-        if (tokens == null || string.IsNullOrEmpty(tokens.RefreshToken))
+        if (provider == "pcloud")
+        {
+            if (tokens == null || string.IsNullOrEmpty(tokens.AccessToken))
+            {
+                log("ERROR: No access token received.");
+                return false;
+            }
+        }
+        else if (tokens == null || string.IsNullOrEmpty(tokens.RefreshToken))
         {
             log("ERROR: No refresh token received. The authorization may need to be revoked and re-done.");
             return false;
@@ -264,23 +288,34 @@ public sealed class OAuthService : IDisposable
         // Save tokens in the format the DLL expects (DPAPI-encrypted)
         try
         {
-            long expiresAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + tokens.ExpiresIn;
-
-            var tokenObj = new
+            var jsonOptions = new JsonSerializerOptions { WriteIndented = true };
+            string json;
+            if (provider == "pcloud")
             {
-                access_token = tokens.AccessToken,
-                refresh_token = tokens.RefreshToken,
-                expires_at = expiresAt
-            };
-
-            string json = JsonSerializer.Serialize(tokenObj, new JsonSerializerOptions
+                // A pCloud token never expires: no refresh_token, no expires_at.
+                json = JsonSerializer.Serialize(new
+                {
+                    access_token = tokens.AccessToken,
+                    hostname = tokens.Hostname
+                }, jsonOptions);
+            }
+            else
             {
-                WriteIndented = true
-            });
+                long expiresAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + tokens.ExpiresIn;
+                json = JsonSerializer.Serialize(new
+                {
+                    access_token = tokens.AccessToken,
+                    refresh_token = tokens.RefreshToken,
+                    expires_at = expiresAt
+                }, jsonOptions);
+            }
 
             await Task.Run(() => TokenFile.WriteJson(tokenPath, json), cancel);
             log($"Tokens saved to: {tokenPath}");
-            log($"Access token expires in {tokens.ExpiresIn}s (the DLL will auto-refresh).");
+            if (provider == "pcloud")
+                log($"pCloud API host: {tokens.Hostname} (the access token does not expire).");
+            else
+                log($"Access token expires in {tokens.ExpiresIn}s (the DLL will auto-refresh).");
             log("Authentication successful!");
             return true;
         }
@@ -292,8 +327,8 @@ public sealed class OAuthService : IDisposable
     }
 
     /// <summary>
-    /// Check if a token file exists and contains a refresh token.
-    /// Returns a status string for display.
+    /// Check if a token file exists and contains a refresh token, or (pCloud) an
+    /// access token that never expires. Returns a status string for display.
     /// </summary>
     public static TokenStatus CheckTokenStatus(string tokenPath)
     {
@@ -310,9 +345,16 @@ public sealed class OAuthService : IDisposable
             var root = doc.RootElement;
 
             bool hasRefresh = root.TryGetProperty("refresh_token", out var rt)
+                              && rt.ValueKind == JsonValueKind.String
                               && rt.GetString()?.Length > 0;
+            // pCloud: an access token with no expiry is a complete sign-in.
+            bool hasLastingAccess = root.TryGetProperty("access_token", out var at)
+                                    && at.ValueKind == JsonValueKind.String
+                                    && at.GetString()?.Length > 0
+                                    && (!root.TryGetProperty("expires_at", out var exp)
+                                        || (exp.ValueKind == JsonValueKind.Number && exp.GetInt64() == 0));
 
-            if (!hasRefresh)
+            if (!hasRefresh && !hasLastingAccess)
                 return new TokenStatus(false, "Token file exists but missing refresh token");
 
             return new TokenStatus(true, S.Get("OAuth_Authenticated"));
@@ -352,6 +394,15 @@ public sealed class OAuthService : IDisposable
                $"&code_challenge_method=S256";
     }
 
+    private static string BuildPCloudAuthUrl(string redirectUri, string state)
+    {
+        return $"{PCloudAuthUrl}" +
+               $"?client_id={Uri.EscapeDataString(PCloudClientId)}" +
+               $"&response_type=code" +
+               $"&redirect_uri={Uri.EscapeDataString(redirectUri)}" +
+               $"&state={Uri.EscapeDataString(state)}";
+    }
+
     private async Task<string?> WaitForCallbackAsync(CancellationToken cancel)
     {
         // Wait up to 5 minutes for the user to complete auth
@@ -381,6 +432,10 @@ public sealed class OAuthService : IDisposable
             {
                 error = "state_mismatch";
                 code = null;
+            }
+            else
+            {
+                _callbackHostname = query["hostname"];
             }
 
         // Send a response to the browser
@@ -466,6 +521,48 @@ public sealed class OAuthService : IDisposable
         throw new Exception($"Token exchange failed (HTTP {(int)resp.StatusCode}): {json}");
     }
 
+    private async Task<TokenResult?> ExchangePCloudCodeAsync(
+        string code, string? callbackHostname, Action<string> log, CancellationToken cancel)
+    {
+        string host = string.IsNullOrEmpty(callbackHostname)
+            ? PCloudDefaultHost
+            : callbackHostname.ToLowerInvariant();
+        if (!PCloudHostRe.IsMatch(host))
+            throw new Exception($"pCloud named an unexpected API host: {host}");
+
+        var fields = new Dictionary<string, string>
+        {
+            ["client_id"] = PCloudClientId,
+            ["client_secret"] = PCloudClientSecret,
+            ["code"] = code
+        };
+
+        log($"pCloud token exchange ({host}): exchanging authorization code...");
+        var resp = await _http.PostAsync($"https://{host}/oauth2_token",
+            new FormUrlEncodedContent(fields), cancel);
+        var json = await resp.Content.ReadAsStringAsync(cancel);
+        if (!resp.IsSuccessStatusCode)
+            throw new Exception($"Token exchange failed (HTTP {(int)resp.StatusCode}): {json}");
+
+        // pCloud reports errors with HTTP 200 and a non-zero "result".
+        using var doc = JsonDocument.Parse(json);
+        var root = doc.RootElement;
+        int result = root.TryGetProperty("result", out var r) && r.ValueKind == JsonValueKind.Number
+            ? r.GetInt32() : -1;
+        if (result != 0)
+        {
+            string err = root.TryGetProperty("error", out var e) ? e.GetString() ?? "" : "";
+            throw new Exception($"Token exchange failed (pCloud result {result}): {err}");
+        }
+
+        log("pCloud token exchange succeeded.");
+        return new TokenResult
+        {
+            AccessToken = root.TryGetProperty("access_token", out var at) ? at.GetString() ?? "" : "",
+            Hostname = host
+        };
+    }
+
     private static TokenResult ParseTokenResponse(string json)
     {
         using var doc = JsonDocument.Parse(json);
@@ -538,4 +635,5 @@ public record TokenResult
     public string AccessToken { get; init; } = "";
     public string RefreshToken { get; init; } = "";
     public long ExpiresIn { get; init; }
+    public string Hostname { get; init; } = "";
 }

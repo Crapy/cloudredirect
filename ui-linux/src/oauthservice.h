@@ -36,5 +36,6 @@ private:
     QString m_state;
     QString m_codeVerifier;
     QString m_redirectUri;
+    QString m_callbackHostname;   // pCloud: API host named in the callback
     int m_port = 0;
 };

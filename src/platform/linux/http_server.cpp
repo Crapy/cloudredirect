@@ -1,6 +1,7 @@
 #include "http_server.h"
 #include "file_util.h"
 #include "cloud_storage.h"
+#include "cloud_provider.h"
 #include "log.h"
 #include "miniz.h"
 
@@ -511,9 +512,14 @@ static void HandleConnection(int clientFd) {
         return;
     }
     
-    // Download (GET) - use RetrieveBlob which fetches from cloud on cache miss
+    // Download (GET) - use RetrieveBlob which fetches from cloud on cache miss.
+    // Steam's download goes before background work, and serves exactly the
+    // version the ClientFileDownload answer promised (Steam rejects any other).
     bool found = false;
-    std::vector<uint8_t> data = CloudStorage::RetrieveBlob(accountId, appId, filename, &found);
+    CloudProviderPriority::Scope steamWaits;
+    const std::string promised = CloudStorage::PromisedShaHex(accountId, appId, filename);
+    std::vector<uint8_t> data = CloudStorage::RetrieveBlob(accountId, appId, filename, &found,
+                                                           promised);
     
     if (!found) {
         LOG("[HttpServer] File not found (local or cloud): %s", filename.c_str());

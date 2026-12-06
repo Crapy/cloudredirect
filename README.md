@@ -2,8 +2,9 @@
 
 ""Steam Cloud"" for 'lua' games.
 
-This is a private Linux64 compatibility fork of
-[crghofficial/cloudredirect](https://github.com/crghofficial/cloudredirect),
+This is a fork of
+[crghofficial/cloudredirect](https://github.com/crghofficial/cloudredirect)
+that adds 64-bit Linux Steam support and keeps the Windows version current,
 based on upstream commit `4e81e492e4678c1d907fbeaef2625846f6afaad8`.
 It retains upstream history and the MIT license; it is not an official upstream release.
 
@@ -40,6 +41,7 @@ Same rough idea on Linux, but involving a flatpak application and a library that
 
 - **Google Drive**
 - **OneDrive**
+- **pCloud** - US and EU accounts. Saves go to a `CloudRedirect` folder in your pCloud drive.
 - **Cloudflare R2**
 - **S3-Compatible** - AWS S3, MinIO, Backblaze B2, Wasabi, DigitalOcean Spaces, and any self-hosted S3 server.
 - **Local folder / mapped drive** - by request of literally one user.
@@ -48,7 +50,7 @@ With more to come over time.
 
 ## Usage (Windows)
 
-Grab the latest release from the [Releases page](https://github.com/crghofficial/cloudredirect/releases).
+Grab the latest release from the [Releases page](https://github.com/Crapy/cloudredirect/releases).
 
 Run the EXE. Pick your mode - STfixer mode for fixes to ST bugs, CloudRedirect mode for the good stuff. In Setup, hit 'Run All Patches'. Go to the Cloud Provider tab, select your provider. If it is a cloud provider, sign in to it.
 
@@ -56,7 +58,7 @@ That's it. Go launch Steam and watch the magic.
 
 ## Usage (Linux)
 
-This private build targets the 64-bit Linux Steam client. Install the native
+This build targets the 64-bit Linux Steam client. Install the native
 archive produced by the Linux build below, with Steam closed. Python 3 is
 required by the installer. Existing Headcrab injection paths remain usable;
 the installer does not download or downgrade Steam.
@@ -72,7 +74,7 @@ Deep Rock Galactic: Survivor. Gaming Mode gameplay produced four saves whose
 SHA-256 hashes matched fresh Google Drive downloads, and playtime increased
 from 542 to 544 minutes locally and in the provider. Normal Steam shutdown and
 exit-time provider access completed without a new core dump or TLS error. The
-installed private app correctly reports its version and whether Steam is loaded.
+installed app correctly reports its version and whether Steam is loaded.
 
 Existing statistics and achievements were preserved. Fresh stat/achievement
 capture remains unproven: the completed run produced no observable changed Steam
@@ -107,10 +109,11 @@ be undone.
   device; they are not uploaded.
 - **How many:** the newest 30 automatic snapshots per game. Set
   `"snapshot_keep"` in `config.json` (0 turns automatic snapshots off, up to
-  1000); it applies after Steam restarts. Snapshots you take yourself and the
-  "Before restore" snapshots are never deleted automatically.
-- **Restoring:** quit Steam completely, then restore from the Snapshots tab of
-  the Linux app, or with
+  1000), or use the setting on the Snapshots page of either app; it applies
+  after Steam restarts. Snapshots you take yourself and the "Before restore"
+  snapshots are never deleted automatically.
+- **Restoring:** quit Steam completely, then restore from the Snapshots page of
+  the Windows or Linux app, or with
   `cloud_redirect_cli snapshot-restore <provider> <account_id> <app_id> <snapshot_id> <cloud_root>`
   (`snapshot-list` shows the ids; `--dry-run` previews the change). The current
   saves are first kept as "Before restore" snapshots, so a restore can be undone.
@@ -199,19 +202,43 @@ older release.
 This Linux port supports x86_64 Steam only. CMake rejects 32-bit toolchains and
 `-DLINUX_32BIT=ON` rather than producing a library for the wrong Steam client.
 
-The companion Flatpak uses the separate application ID
-`org.cloudredirect.CloudRedirect.Private`. After the native build, copy the
-matched pair and build on a native Linux filesystem (Flatpak Builder does not
-support a Windows/WSL shared mount):
+The companion Flatpak uses the regular application ID
+`org.cloudredirect.CloudRedirect`, so it replaces the CloudRedirect Flatpak.
+Remove the installed copy and its `cloudredirect` update repository first;
+otherwise `flatpak update` (and Discover) would put that repository's build
+back. Settings in `~/.config/CloudRedirect` and app data are kept:
+
+```bash
+flatpak uninstall --user org.cloudredirect.CloudRedirect
+flatpak remote-delete --user cloudredirect   # if present
+flatpak install --user --bundle cloudredirect-X.Y.Z.flatpak
+```
+
+Use `--system` instead of `--user` if CloudRedirect was installed system-wide
+(`flatpak list --app --columns=application,installation`).
+
+To build it, copy the matched pair from the native build and build on a native
+Linux filesystem (Flatpak Builder does not support a Windows/WSL shared mount):
 
 ```bash
 cp build-linux64/cloud_redirect.so build-linux64/cloud_redirect_cli flatpak/
 bash flatpak/build.sh
-flatpak build-bundle ~/.local/share/flatpak/repo dist/cloudredirect-private.flatpak org.cloudredirect.CloudRedirect.Private
+version=$(sed -n 's:.*<ReleaseVersion>\(.*\)</ReleaseVersion>.*:\1:p' Version.props)
+bundle=dist/cloudredirect-$version.flatpak
+flatpak build-bundle ~/.local/share/flatpak/repo "$bundle" org.cloudredirect.CloudRedirect
+sha256sum "$bundle" | cut -d' ' -f1 > "$bundle.sha256"
 ```
 
-The script checks for Flatpak Builder and KDE runtime/SDK 6.10. This private
-variant disables upstream binary replacement.
+The script checks for Flatpak Builder and KDE runtime/SDK 6.10.
+
+The app updates itself from this repository's
+[releases](https://github.com/Crapy/cloudredirect/releases). On start it looks
+for the newest release (not a draft or prerelease) tagged `vX.Y.Z` above its own
+version that has a `cloudredirect-X.Y.Z.flatpak` asset, and offers to
+install it. Attach the `.sha256` file too: when a release has one, the app
+refuses a download that does not match it. The update installs over the current
+app with `flatpak install --user --bundle` and keeps its settings and data;
+redeploy the native library from the Setup tab afterward, with Steam closed.
 
 This checkout retains upstream history and its MIT license. The `upstream`
 remote is configured for fetching with pushes disabled; no `origin` is set.

@@ -1,4 +1,4 @@
-app-id: org.cloudredirect.CloudRedirect.Private
+app-id: org.cloudredirect.CloudRedirect
 runtime: org.kde.Platform
 runtime-version: '6.10'
 sdk: org.kde.Sdk
@@ -60,8 +60,7 @@ modules:
       # ui-linux/CMakeLists.txt. Do NOT hardcode CR_RELEASE_VERSION here -- it
       # overrides Version.props and drifts out of sync.
       - -DCMAKE_BUILD_TYPE=Release
-      - -DCR_PRIVATE_BUILD=ON
-      - -DCR_APP_ID=org.cloudredirect.CloudRedirect.Private
+      - -DCR_APP_ID=org.cloudredirect.CloudRedirect
     sources:
       - type: dir
         path: ../ui-linux
@@ -83,19 +82,19 @@ modules:
   - name: desktop-file
     buildsystem: simple
     build-commands:
-      - install -Dm644 org.cloudredirect.CloudRedirect.Private.desktop /app/share/applications/org.cloudredirect.CloudRedirect.Private.desktop
-      - install -Dm644 org.cloudredirect.CloudRedirect.Private.metainfo.xml /app/share/metainfo/org.cloudredirect.CloudRedirect.Private.metainfo.xml
+      - install -Dm644 org.cloudredirect.CloudRedirect.desktop /app/share/applications/org.cloudredirect.CloudRedirect.desktop
+      - install -Dm644 org.cloudredirect.CloudRedirect.metainfo.xml /app/share/metainfo/org.cloudredirect.CloudRedirect.metainfo.xml
       - |
         for size in 16x16 32x32 48x48 64x64 128x128 256x256 512x512; do
           install -Dm644 "icons/${size}/apps/cloudredirect.png" \
-            "/app/share/icons/hicolor/${size}/apps/org.cloudredirect.CloudRedirect.Private.png"
+            "/app/share/icons/hicolor/${size}/apps/org.cloudredirect.CloudRedirect.png"
         done
       - gtk-update-icon-cache -f -t /app/share/icons/hicolor || true
     sources:
       - type: file
-        path: org.cloudredirect.CloudRedirect.Private.desktop
+        path: org.cloudredirect.CloudRedirect.desktop
       - type: file
-        path: org.cloudredirect.CloudRedirect.Private.metainfo.xml
+        path: org.cloudredirect.CloudRedirect.metainfo.xml
       - type: dir
         path: icons
         dest: icons

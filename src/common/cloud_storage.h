@@ -31,7 +31,23 @@ bool StoreBlobStaged(uint32_t accountId, uint32_t appId, uint64_t batchId,
 
 // Cloud-first when active; returns empty if not found.
 // Sets *found=true if the blob exists (even if 0 bytes).
-// expectedShaHex: cloud SHA; skip network if local cache matches.
+// expectedShaHex: the version to serve (e.g. the one promised to Steam); when
+// set, the cloud state isn't consulted. Served from the local cache if it
+// matches, else from the provider by that SHA.
+// The SHA a ClientFileDownload answer promised Steam for a file. Steam fetches
+// the URL right after and accepts only those bytes, so the download serves
+// exactly that version (cache, else provider by SHA) instead of re-deciding it.
+// A published cloud state lists only blobs confirmed durable when it was
+// published (VerifyAndHealManifestForPublish), and blobs it references are never
+// collected. Recording them lets the next publish skip re-listing the app's
+// whole blob tree (a search per folder) and check only what's new.
+void RecordBlobsOfPublishedState(uint32_t accountId, uint32_t appId,
+                                 const std::vector<std::vector<uint8_t>>& shas);
+
+void RememberPromisedSha(uint32_t accountId, uint32_t appId, const std::string& filename,
+                         const std::vector<uint8_t>& sha);
+std::string PromisedShaHex(uint32_t accountId, uint32_t appId, const std::string& filename);
+
 std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                                    const std::string& filename,
                                    bool* found = nullptr,

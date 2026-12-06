@@ -95,6 +95,7 @@ set(COMMON_SOURCES
 set(PROVIDER_SOURCES
     src/providers/google_drive.cpp
     src/providers/onedrive.cpp
+    src/providers/pcloud.cpp
     src/providers/local_disk_provider.cpp
     src/providers/s3_provider.cpp
     src/providers/r2_provider.cpp
@@ -333,6 +334,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_native_tests.cpp)
         src/common/miniz_zip.c
         src/providers/google_drive.cpp
         src/providers/onedrive.cpp
+        src/providers/pcloud.cpp
         src/providers/local_disk_provider.cpp
         src/providers/s3_provider.cpp
         src/providers/r2_provider.cpp
@@ -426,6 +428,19 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/tests/autocloud_native_tests.cpp)
 endif()
 
 # Individually-guarded tests, so a partial tests/ tree still builds.
+if(EXISTS ${CMAKE_SOURCE_DIR}/tests/batch_merge_tests.cpp
+   AND NOT TARGET batch_merge_tests)
+    add_executable(batch_merge_tests
+        tests/batch_merge_tests.cpp
+        src/common/batch_merge.cpp
+    )
+    target_include_directories(batch_merge_tests PRIVATE src/common)
+    if(MSVC)
+        target_compile_options(batch_merge_tests PRIVATE /UNDEBUG)
+    endif()
+    add_test(NAME batch_merge_tests COMMAND batch_merge_tests)
+endif()
+
 if(EXISTS ${CMAKE_SOURCE_DIR}/tests/pending_ops_journal_tests.cpp
    AND NOT TARGET pending_ops_journal_tests)
     add_executable(pending_ops_journal_tests
@@ -514,22 +529,128 @@ if(TARGET Frida::Gum AND EXISTS "${CMAKE_SOURCE_DIR}/tests/stats_account_switch_
     add_test(NAME stats_account_switch_tests COMMAND stats_account_switch_tests)
 endif()
 
-if(UNIX AND EXISTS "${CMAKE_SOURCE_DIR}/tests/gdrive_provider_tests.cpp")
+# Same suite on Windows: it exercises shared stats code (account switches,
+# seed stop, push requeue) and stubs the logger itself.
+if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/tests/stats_account_switch_tests.cpp")
+    add_executable(stats_account_switch_tests
+        tests/stats_account_switch_tests.cpp
+        src/common/stats_store.cpp
+        src/common/stats_handlers.cpp
+        src/common/protobuf.cpp
+        src/common/json.cpp
+        src/common/vdf.cpp
+        src/common/metadata_sync.cpp
+        src/platform/win/platform_win.cpp)
+    target_include_directories(stats_account_switch_tests PRIVATE src/common src/platform/win)
+    # The suite checks with assert(); keep it active in Release.
+    target_compile_options(stats_account_switch_tests PRIVATE /UNDEBUG)
+    target_link_libraries(stats_account_switch_tests PRIVATE Shlwapi Advapi32 Crypt32 Shell32 Ole32)
+    add_test(NAME stats_account_switch_tests COMMAND stats_account_switch_tests)
+endif()
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/gdrive_provider_tests.cpp")
     add_executable(gdrive_provider_tests
         tests/gdrive_provider_tests.cpp
         src/common/cloud_provider_base.cpp
         src/providers/google_drive.cpp
-        src/common/json.cpp
-        src/platform/linux/http_util.cpp)
-    target_include_directories(gdrive_provider_tests PRIVATE src/common src/providers src/platform/linux)
-    target_compile_definitions(gdrive_provider_tests PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
-    target_compile_options(gdrive_provider_tests PRIVATE -UNDEBUG)
-    target_link_libraries(gdrive_provider_tests PRIVATE pthread)
+        src/common/json.cpp)
+    target_include_directories(gdrive_provider_tests PRIVATE src/common src/providers)
+    if(WIN32)
+        target_sources(gdrive_provider_tests PRIVATE src/platform/win/http_util.cpp)
+        target_include_directories(gdrive_provider_tests PRIVATE src/platform/win)
+        target_compile_options(gdrive_provider_tests PRIVATE /UNDEBUG)
+        target_link_libraries(gdrive_provider_tests PRIVATE Shlwapi Advapi32 ws2_32 winhttp Crypt32 Shell32 Ole32)
+    else()
+        target_sources(gdrive_provider_tests PRIVATE src/platform/linux/http_util.cpp)
+        target_include_directories(gdrive_provider_tests PRIVATE src/platform/linux)
+        target_compile_definitions(gdrive_provider_tests PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+        target_compile_options(gdrive_provider_tests PRIVATE -UNDEBUG)
+        target_link_libraries(gdrive_provider_tests PRIVATE pthread)
+    endif()
     add_test(NAME gdrive_provider_tests COMMAND gdrive_provider_tests)
     set_tests_properties(gdrive_provider_tests PROPERTIES TIMEOUT 60)
 endif()
 
+# pCloud provider against an in-memory fake of the pCloud JSON API.
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/pcloud_provider_tests.cpp")
+    add_executable(pcloud_provider_tests
+        tests/pcloud_provider_tests.cpp
+        src/common/cloud_provider_base.cpp
+        src/providers/pcloud.cpp
+        src/common/json.cpp)
+    target_include_directories(pcloud_provider_tests PRIVATE src/common src/providers)
+    if(WIN32)
+        target_sources(pcloud_provider_tests PRIVATE src/platform/win/http_util.cpp)
+        target_include_directories(pcloud_provider_tests PRIVATE src/platform/win)
+        target_compile_options(pcloud_provider_tests PRIVATE /UNDEBUG)
+        target_link_libraries(pcloud_provider_tests PRIVATE Shlwapi Advapi32 ws2_32 winhttp Crypt32 Shell32 Ole32)
+    else()
+        target_sources(pcloud_provider_tests PRIVATE src/platform/linux/http_util.cpp)
+        target_include_directories(pcloud_provider_tests PRIVATE src/platform/linux)
+        target_compile_definitions(pcloud_provider_tests PRIVATE _GLIBCXX_USE_CXX11_ABI=0)
+        target_compile_options(pcloud_provider_tests PRIVATE -UNDEBUG)
+        target_link_libraries(pcloud_provider_tests PRIVATE pthread)
+    endif()
+    add_test(NAME pcloud_provider_tests COMMAND pcloud_provider_tests)
+    set_tests_properties(pcloud_provider_tests PROPERTIES TIMEOUT 60)
+endif()
+
 # Save snapshots against a real LocalDiskProvider "cloud" in a temp folder.
+# Windows: the same suites over the WinHTTP/DPAPI platform layer.
+if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/tests/save_snapshots_tests.cpp")
+    set(_cr_win_snapshot_test_sources
+        src/common/save_snapshots.cpp
+        src/common/snapshot_ops.cpp
+        src/common/cloud_work_queue.cpp
+        src/common/cloud_storage.cpp
+        src/common/local_storage.cpp
+        src/common/local_metadata_store.cpp
+        src/common/legacy_metadata_cleanup.cpp
+        src/common/manifest_store.cpp
+        src/common/app_state.cpp
+        src/common/coop_yield.cpp
+        src/common/token_store.cpp
+        src/common/cloud_staging.cpp
+        src/common/pending_ops_journal.cpp
+        src/common/json.cpp
+        src/common/cloud_provider_base.cpp
+        src/common/sigv4.cpp
+        src/common/sha256_hmac.cpp
+        src/common/autocloud_scan.cpp
+        src/common/vdf.cpp
+        src/common/miniz.c
+        src/common/miniz_tdef.c
+        src/common/miniz_tinfl.c
+        src/common/miniz_zip.c
+        src/providers/google_drive.cpp
+        src/providers/onedrive.cpp
+        src/providers/pcloud.cpp
+        src/providers/local_disk_provider.cpp
+        src/providers/s3_provider.cpp
+        src/providers/r2_provider.cpp
+        src/platform/win/log.cpp
+        src/platform/win/platform_win.cpp
+        src/platform/win/http_util.cpp
+        src/platform/win/http_transport_win.cpp
+        src/platform/win/token_store_win.cpp)
+    set(_cr_win_snapshot_tests save_snapshots_tests)
+    # Same objects; repeated worker start/stop must never hang (lost wakeup).
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/cloud_work_queue_shutdown_tests.cpp")
+        list(APPEND _cr_win_snapshot_tests cloud_work_queue_shutdown_tests)
+    endif()
+    foreach(_cr_test IN LISTS _cr_win_snapshot_tests)
+        add_executable(${_cr_test} tests/${_cr_test}.cpp ${_cr_win_snapshot_test_sources})
+        target_include_directories(${_cr_test} PRIVATE src/common src/providers src/platform/win)
+        target_compile_definitions(${_cr_test} PRIVATE CLOUDREDIRECT_TESTING MINIZ_NO_STDIO
+            CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
+        target_compile_options(${_cr_test} PRIVATE /UNDEBUG)
+        target_link_libraries(${_cr_test} PRIVATE
+            Shlwapi Advapi32 ws2_32 winhttp Crypt32 Shell32 Ole32 Psapi)
+        add_test(NAME ${_cr_test} COMMAND ${_cr_test})
+        set_tests_properties(${_cr_test} PROPERTIES TIMEOUT 120)
+    endforeach()
+endif()
+
 if(UNIX AND TARGET CloudRedirect::NativeHttp AND
    EXISTS "${CMAKE_SOURCE_DIR}/tests/save_snapshots_tests.cpp")
     add_executable(save_snapshots_tests
@@ -559,6 +680,7 @@ if(UNIX AND TARGET CloudRedirect::NativeHttp AND
         src/common/miniz_zip.c
         src/providers/google_drive.cpp
         src/providers/onedrive.cpp
+        src/providers/pcloud.cpp
         src/providers/local_disk_provider.cpp
         src/providers/s3_provider.cpp
         src/providers/r2_provider.cpp

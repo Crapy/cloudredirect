@@ -146,7 +146,7 @@ public partial class DashboardPage : Page
             return;
         }
 
-        // OAuth providers (gdrive, onedrive)
+        // OAuth providers (gdrive, onedrive, pcloud)
         if (config.TokenPath != null && preCheckedStatus != null)
         {
             ProviderStatus.Text = preCheckedStatus.IsAuthenticated

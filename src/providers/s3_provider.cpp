@@ -190,6 +190,7 @@ HttpUtil::HttpResp S3Provider::SignedRequest(
             if (CloudProviderStop::Requested()) break;   // shutting down: no backoff
             int baseMs = 1000 * (1 << (attempt - 1));
             int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
+            if (CloudProviderBudget::WouldExceed(baseMs + jitter)) break;  // Steam is waiting
             std::this_thread::sleep_for(std::chrono::milliseconds(baseMs + jitter));
         }
 

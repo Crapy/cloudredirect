@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>org.cloudredirect.CloudRedirect.Private</id>
+  <id>org.cloudredirect.CloudRedirect</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
-  <name>CloudRedirect (Private)</name>
+  <name>CloudRedirect</name>
   <summary>Steam Cloud redirection magic for Linux!</summary>
   
   <description>
@@ -13,12 +13,12 @@
     </p>
   </description>
   
-  <icon type="stock">org.cloudredirect.CloudRedirect.Private</icon>
+  <icon type="stock">org.cloudredirect.CloudRedirect</icon>
   
-  <launchable type="desktop-id">org.cloudredirect.CloudRedirect.Private.desktop</launchable>
+  <launchable type="desktop-id">org.cloudredirect.CloudRedirect.desktop</launchable>
   
-  <url type="homepage">https://github.com/crghofficial/cloudredirect</url>
-  <url type="bugtracker">https://github.com/crghofficial/cloudredirect/issues</url>
+  <url type="homepage">https://github.com/Crapy/cloudredirect</url>
+  <url type="bugtracker">https://github.com/Crapy/cloudredirect/issues</url>
   
   <developer_name>Selectively11</developer_name>
   
@@ -38,6 +38,27 @@
   <content_rating type="oars-1.1" />
   
   <releases>
+    <release version="2.7.0" date="2026-12-06">
+      <description>
+        <p>pCloud is a new cloud provider (US and EU accounts): sign in from the
+        Cloud Provider page, or migrate existing saves to it from Google Drive,
+        OneDrive, R2 or S3. Migrations retry files a provider rate-limited.
+        Fixes a save upload refused at game exit ("Steam Cloud out of sync")
+        when an earlier Steam request's time limit was left behind. Google Drive
+        runs faster under its current request quota.</p>
+      </description>
+    </release>
+    <release version="2.6.8" date="2026-12-04">
+      <description>
+        <p>CloudRedirect now installs as the regular CloudRedirect app
+        (org.cloudredirect.CloudRedirect) and replaces it, and it updates
+        itself from this project's GitHub releases: when a newer version is
+        published, it offers to download and install it.
+        Achievement edits made while Steam was closed are uploaded on the next
+        start, Steam's newer achievement schema is used when stats are
+        re-imported, and save-file rules are applied again on every cloud call.</p>
+      </description>
+    </release>
     <release version="2.6.7" date="2026-12-04">
       <description>
         <p>Save snapshots: every synced save is kept on this device, and the new

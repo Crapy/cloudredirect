@@ -18,18 +18,18 @@
 #include <filesystem>
 #include <string>
 #include <thread>
-#include <unistd.h>
 
 int main() {
     namespace fs = std::filesystem;
     using Clock = std::chrono::steady_clock;
 
     const fs::path root = fs::temp_directory_path() /
-        ("cloudredirect-workqueue-" + std::to_string(getpid()));
+        ("cloudredirect-workqueue-" + std::to_string(
+            Clock::now().time_since_epoch().count()));
     fs::create_directories(root);
     LocalDiskProvider provider;
     if (!provider.Init(root.string() + "/")) {
-        std::fprintf(stderr, "FAIL: LocalDiskProvider::Init(%s)\n", root.c_str());
+        std::fprintf(stderr, "FAIL: LocalDiskProvider::Init(%s)\n", root.string().c_str());
         return 1;
     }
     CloudWorkQueue::SetWorkerThreadCount(1);
