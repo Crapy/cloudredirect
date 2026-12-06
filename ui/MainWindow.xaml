@@ -107,6 +107,10 @@
                                         Icon="{ui:SymbolIcon Apps24}"
                                         Content="{res:Loc Nav_Apps}"
                                         TargetPageType="{x:Type pages:AppsPage}" />
+                <ui:NavigationViewItem x:Name="NavSnapshots"
+                                        Icon="{ui:SymbolIcon History24}"
+                                        Content="{res:Loc Nav_Snapshots}"
+                                        TargetPageType="{x:Type pages:SnapshotsPage}" />
                 <ui:NavigationViewItem x:Name="NavCleanup"
                                          Icon="{ui:SymbolIcon Delete24}"
                                          Content="{res:Loc Nav_Cleanup}"

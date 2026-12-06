@@ -425,7 +425,7 @@ Forçar encerramento?</value>
     <value>Provedor de Nuvem</value>
   </data>
   <data name="CloudProvider_Description" xml:space="preserve">
-    <value>Configure seu provedor de Steam Cloud. Google Drive, OneDrive, Cloudflare R2, provedores S3 genéricos ou uma pasta local.</value>
+    <value>Configure seu provedor de Steam Cloud. Google Drive, OneDrive, pCloud, Cloudflare R2, provedores S3 genéricos ou uma pasta local.</value>
   </data>
   <data name="CloudProvider_Provider" xml:space="preserve">
     <value>Provedor</value>
@@ -435,6 +435,9 @@ Forçar encerramento?</value>
   </data>
   <data name="CloudProvider_OneDrive" xml:space="preserve">
     <value>OneDrive</value>
+  </data>
+  <data name="CloudProvider_PCloud" xml:space="preserve">
+    <value>pCloud</value>
   </data>
   <data name="CloudProvider_FolderMappedDrive" xml:space="preserve">
     <value>Pasta / Drive Mapeado</value>
@@ -1187,6 +1190,9 @@ Tem certeza?</value>
   </data>
   <data name="Provider_OneDrive" xml:space="preserve">
     <value>OneDrive</value>
+  </data>
+  <data name="Provider_PCloud" xml:space="preserve">
+    <value>pCloud</value>
   </data>
   <data name="Provider_FolderNetworkDrive" xml:space="preserve">
     <value>Pasta / Drive de Rede</value>
@@ -1967,4 +1973,272 @@ Tem certeza?</value>
     <value>Escaneando provedor de origem...</value>
   </data>
 
+  <data name="Nav_Snapshots" xml:space="preserve">
+    <value>Snapshots</value>
+  </data>
+  <data name="Snapshots_Title" xml:space="preserve">
+    <value>Snapshots</value>
+  </data>
+  <data name="Snapshots_Description" xml:space="preserve">
+    <value>O CloudRedirect guarda um snapshot do save de cada jogo após cada sincronização com a nuvem. Escolha um jogo para ver os snapshots, criar um ou restaurar um save anterior.</value>
+  </data>
+  <data name="Snapshots_SearchPlaceholder" xml:space="preserve">
+    <value>Pesquisar por nome ou App ID...</value>
+  </data>
+  <data name="Snapshots_Refresh" xml:space="preserve">
+    <value>Atualizar</value>
+  </data>
+  <data name="Snapshots_Back" xml:space="preserve">
+    <value>Voltar</value>
+  </data>
+  <data name="Snapshots_SnapshotNow" xml:space="preserve">
+    <value>Criar snapshot</value>
+  </data>
+  <data name="Snapshots_Restore" xml:space="preserve">
+    <value>Restaurar</value>
+  </data>
+  <data name="Snapshots_DeleteTooltip" xml:space="preserve">
+    <value>Excluir este snapshot</value>
+  </data>
+  <data name="Snapshots_Loading" xml:space="preserve">
+    <value>Carregando snapshots...</value>
+  </data>
+  <data name="Snapshots_NoneForGame" xml:space="preserve">
+    <value>Este jogo ainda não tem snapshots.
+
+O CloudRedirect cria um automaticamente após cada sincronização, ou use Criar snapshot.</value>
+  </data>
+  <data name="Snapshots_NoGames" xml:space="preserve">
+    <value>Nenhum jogo encontrado.
+
+Os jogos aparecem aqui quando o CloudRedirect sincroniza os saves deles.</value>
+  </data>
+  <data name="Snapshots_NoMatch" xml:space="preserve">
+    <value>Nenhum jogo corresponde a "{0}"</value>
+  </data>
+  <data name="Snapshots_KeepTitle" xml:space="preserve">
+    <value>Snapshots a manter por jogo</value>
+  </data>
+  <data name="Snapshots_KeepDescription" xml:space="preserve">
+    <value>Quantos snapshots automáticos manter por jogo; os mais antigos saem primeiro. 0 desativa os snapshots automáticos. Snapshots manuais e 'Antes de restaurar' nunca são removidos automaticamente. Vale após reiniciar a Steam.</value>
+  </data>
+  <data name="Snapshots_KeepSaveFailed" xml:space="preserve">
+    <value>Não foi possível salvar a configuração: {0}</value>
+  </data>
+  <data name="Snapshots_LoadFailed" xml:space="preserve">
+    <value>Não foi possível carregar os snapshots: {0}</value>
+  </data>
+  <data name="Snapshots_SteamNotFound" xml:space="preserve">
+    <value>A Steam não foi encontrada. Defina a pasta da Steam em Configuração primeiro.</value>
+  </data>
+  <data name="Snapshots_AppName" xml:space="preserve">
+    <value>App {0}</value>
+  </data>
+  <data name="Snapshots_AppIdLabel" xml:space="preserve">
+    <value>ID: {0}</value>
+  </data>
+  <data name="Snapshots_AccountLabel" xml:space="preserve">
+    <value>Conta {0}</value>
+  </data>
+  <data name="Snapshots_GamesOne" xml:space="preserve">
+    <value>1 jogo</value>
+  </data>
+  <data name="Snapshots_GamesMany" xml:space="preserve">
+    <value>{0} jogos</value>
+  </data>
+  <data name="Snapshots_CountOne" xml:space="preserve">
+    <value>1 snapshot</value>
+  </data>
+  <data name="Snapshots_CountMany" xml:space="preserve">
+    <value>{0} snapshots</value>
+  </data>
+  <data name="Snapshots_FilesOne" xml:space="preserve">
+    <value>1 arquivo</value>
+  </data>
+  <data name="Snapshots_FilesMany" xml:space="preserve">
+    <value>{0} arquivos</value>
+  </data>
+  <data name="Snapshots_NoneYet" xml:space="preserve">
+    <value>Nenhum snapshot ainda</value>
+  </data>
+  <data name="Snapshots_Latest" xml:space="preserve">
+    <value>último {0}</value>
+  </data>
+  <data name="Snapshots_OnDisk" xml:space="preserve">
+    <value>{0} em disco</value>
+  </data>
+  <data name="Snapshots_ChangeNumber" xml:space="preserve">
+    <value>Alteração nº {0}</value>
+  </data>
+  <data name="Snapshots_FromMachine" xml:space="preserve">
+    <value>de {0}</value>
+  </data>
+  <data name="Snapshots_ShowFiles" xml:space="preserve">
+    <value>Mostrar arquivos ({0})</value>
+  </data>
+  <data name="Snapshots_HideFiles" xml:space="preserve">
+    <value>Ocultar arquivos ({0})</value>
+  </data>
+  <data name="Snapshots_KindAuto" xml:space="preserve">
+    <value>Automático</value>
+  </data>
+  <data name="Snapshots_KindCloud" xml:space="preserve">
+    <value>Outro dispositivo</value>
+  </data>
+  <data name="Snapshots_KindManual" xml:space="preserve">
+    <value>Manual</value>
+  </data>
+  <data name="Snapshots_KindPreRestore" xml:space="preserve">
+    <value>Antes de restaurar</value>
+  </data>
+  <data name="Snapshots_KindSnapshot" xml:space="preserve">
+    <value>Snapshot</value>
+  </data>
+  <data name="Snapshots_UnknownDate" xml:space="preserve">
+    <value>data desconhecida</value>
+  </data>
+  <data name="Snapshots_Cancel" xml:space="preserve">
+    <value>Cancelar</value>
+  </data>
+  <data name="Snapshots_NowTitle" xml:space="preserve">
+    <value>Criar snapshot</value>
+  </data>
+  <data name="Snapshots_NowPrompt" xml:space="preserve">
+    <value>Criar um snapshot do save atual de '{0}'?</value>
+  </data>
+  <data name="Snapshots_NowNote" xml:space="preserve">
+    <value>Snapshots manuais nunca são removidos automaticamente.</value>
+  </data>
+  <data name="Snapshots_NowLabelPlaceholder" xml:space="preserve">
+    <value>Rótulo (opcional), ex.: Antes do chefe final</value>
+  </data>
+  <data name="Snapshots_NowConfirm" xml:space="preserve">
+    <value>Criar snapshot</value>
+  </data>
+  <data name="Snapshots_Taking" xml:space="preserve">
+    <value>Criando snapshot...</value>
+  </data>
+  <data name="Snapshots_Taken" xml:space="preserve">
+    <value>Snapshot criado.</value>
+  </data>
+  <data name="Snapshots_Duplicate" xml:space="preserve">
+    <value>O save atual é igual ao último snapshot, então não foi preciso criar um novo.</value>
+  </data>
+  <data name="Snapshots_DeleteTitle" xml:space="preserve">
+    <value>Excluir snapshot</value>
+  </data>
+  <data name="Snapshots_DeletePrompt" xml:space="preserve">
+    <value>Excluir este snapshot permanentemente?</value>
+  </data>
+  <data name="Snapshots_DeletePreRestoreWarning" xml:space="preserve">
+    <value>Este é o save de antes de uma restauração. Sem ele você não pode desfazer essa restauração.</value>
+  </data>
+  <data name="Snapshots_DeleteCannotUndo" xml:space="preserve">
+    <value>Isso não pode ser desfeito.</value>
+  </data>
+  <data name="Snapshots_DeleteButton" xml:space="preserve">
+    <value>Excluir</value>
+  </data>
+  <data name="Snapshots_DeleteCountdown" xml:space="preserve">
+    <value>Excluir ({0})</value>
+  </data>
+  <data name="Snapshots_Deleting" xml:space="preserve">
+    <value>Excluindo...</value>
+  </data>
+  <data name="Snapshots_Deleted" xml:space="preserve">
+    <value>Snapshot excluído.</value>
+  </data>
+  <data name="Snapshots_RestoreTitle" xml:space="preserve">
+    <value>Restaurar snapshot</value>
+  </data>
+  <data name="Snapshots_Checking" xml:space="preserve">
+    <value>Verificando o que esta restauração altera...</value>
+  </data>
+  <data name="Snapshots_PreviewFailed" xml:space="preserve">
+    <value>Não foi possível preparar a restauração: {0}</value>
+  </data>
+  <data name="Snapshots_SteamRunning" xml:space="preserve">
+    <value>A Steam está em execução. Feche a Steam completamente (Steam &gt; Sair) e tente novamente.</value>
+  </data>
+  <data name="Snapshots_CheckAgain" xml:space="preserve">
+    <value>Verificar novamente</value>
+  </data>
+  <data name="Snapshots_RestorePrompt" xml:space="preserve">
+    <value>Restaurar '{0}' para o save de {1}?</value>
+  </data>
+  <data name="Snapshots_RestoreChanges" xml:space="preserve">
+    <value>{0}: {1} recuperados, {2} substituídos e {3} removidos em relação ao save atual.</value>
+  </data>
+  <data name="Snapshots_RestoreUndoNote" xml:space="preserve">
+    <value>O CloudRedirect primeiro guarda seus saves locais e na nuvem atuais como snapshots 'Antes de restaurar', para que você possa desfazer.</value>
+  </data>
+  <data name="Snapshots_RestoreSteamNote" xml:space="preserve">
+    <value>A Steam precisa estar totalmente fechada. Depois de restaurar, abra a Steam e inicie o jogo: a Steam baixa o save restaurado. Se a Steam indicar um conflito de sincronização, escolha o save da nuvem.</value>
+  </data>
+  <data name="Snapshots_RestoreLocalOnly" xml:space="preserve">
+    <value>Os saves são restaurados apenas neste dispositivo.</value>
+  </data>
+  <data name="Snapshots_RestoreOtherDevices" xml:space="preserve">
+    <value>Feche o jogo nos seus outros dispositivos; eles recebem o save restaurado na próxima vez que o iniciarem.</value>
+  </data>
+  <data name="Snapshots_SessionElsewhere" xml:space="preserve">
+    <value>O jogo pode ainda estar aberto em outro dispositivo. Feche-o lá antes de restaurar.</value>
+  </data>
+  <data name="Snapshots_RestoreButton" xml:space="preserve">
+    <value>Restaurar</value>
+  </data>
+  <data name="Snapshots_Restoring" xml:space="preserve">
+    <value>Restaurando... Mantenha o CloudRedirect aberto até terminar.</value>
+  </data>
+  <data name="Snapshots_RestoreDone" xml:space="preserve">
+    <value>Restauração concluída.</value>
+  </data>
+  <data name="Snapshots_RestoreDoneNext" xml:space="preserve">
+    <value>Abra a Steam e inicie o jogo: a Steam baixa o save restaurado. Se a Steam indicar um conflito de sincronização, escolha o save da nuvem.</value>
+  </data>
+  <data name="Snapshots_RestoreUndoKept" xml:space="preserve">
+    <value>Seu save anterior foi guardado como snapshot 'Antes de restaurar', para que você possa desfazer.</value>
+  </data>
+  <data name="Snapshots_RestoreFailed" xml:space="preserve">
+    <value>A restauração falhou: {0}</value>
+  </data>
+  <data name="Snapshots_RestoreFailedKept" xml:space="preserve">
+    <value>Seu save atual foi guardado como snapshot 'Antes de restaurar'.</value>
+  </data>
+  <data name="Snapshots_CloseGuardTitle" xml:space="preserve">
+    <value>Restauração em andamento</value>
+  </data>
+  <data name="Snapshots_CloseGuardMessage" xml:space="preserve">
+    <value>Uma restauração ainda está em andamento. Fechar o CloudRedirect agora não a interrompe, mas você não verá se funcionou. Aguarde até terminar.</value>
+  </data>
+  <data name="Snapshots_CloseAnyway" xml:space="preserve">
+    <value>Fechar mesmo assim</value>
+  </data>
+  <data name="Snapshots_KeepWaiting" xml:space="preserve">
+    <value>Continuar aguardando</value>
+  </data>
+  <data name="Snapshots_InvalidSnapshot" xml:space="preserve">
+    <value>Snapshot inválido.</value>
+  </data>
+  <data name="Snapshots_CliMissing" xml:space="preserve">
+    <value>A CLI do CloudRedirect não está disponível nesta versão.</value>
+  </data>
+  <data name="Snapshots_CliLaunchFailed" xml:space="preserve">
+    <value>Não foi possível iniciar a CLI do CloudRedirect: {0}</value>
+  </data>
+  <data name="Snapshots_TimedOut" xml:space="preserve">
+    <value>Tempo esgotado após {0} segundos. Tente novamente.</value>
+  </data>
+  <data name="Snapshots_Cancelled" xml:space="preserve">
+    <value>Cancelado.</value>
+  </data>
+  <data name="Snapshots_CommandFailed" xml:space="preserve">
+    <value>O comando de snapshot falhou (código de saída {0}).</value>
+  </data>
+  <data name="Snapshots_NotSupported" xml:space="preserve">
+    <value>Esta versão do CloudRedirect não oferece snapshots. Atualize o CloudRedirect.</value>
+  </data>
+  <data name="Snapshots_Unreadable" xml:space="preserve">
+    <value>A CLI do CloudRedirect retornou uma resposta ilegível.</value>
+  </data>
 </root>

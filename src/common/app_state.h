@@ -89,7 +89,17 @@ StateFetchResult FetchCloudStateBounded(uint32_t accountId, uint32_t appId,
 
 // Serve-path cache accessor: returns cached state if fresh + no foreign session, else live fetch.
 // Not for read-modify-write callers.
-StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId);
+// maxCacheAgeMs: staleness ceiling for reusing the cache. The 3 s default covers
+// a download burst right after the GetChangelist that warmed it while bounding
+// cross-machine staleness.
+StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId,
+                                         int64_t maxCacheAgeMs = 3000);
+
+// How old a cached cloud state a file download may reuse. A download only needs
+// the file's SHA, Steam's changelist check refreshes the cache with a live fetch,
+// and under a tight provider quota a fresh fetch per file costs minutes. Uploads
+// (BeginBatch) keep the 3 s default: they need the newest CN.
+inline constexpr int64_t kDownloadStateMaxAgeMs = 60000;
 
 // Report this client's own Steam id so the serve cache treats only foreign-client
 // sessions as contention. See g_ownClientId in app_state.cpp.
@@ -113,7 +123,23 @@ void ReleaseCloudSession(uint32_t accountId, uint32_t appId, uint64_t clientId);
 // Deferred cloud-publish barrier; waited on by session release + next BeginBatch.
 void SetPendingPublish(uint32_t accountId, uint32_t appId,
                        std::shared_future<void> fut);
-void WaitForPendingPublish(uint32_t accountId, uint32_t appId);
+// Returns false only when the calling thread's Steam-wait budget
+// (CloudProviderBudget) ran out first; the publish is then still running.
+bool WaitForPendingPublish(uint32_t accountId, uint32_t appId);
+
+// The newest cloud state this process has fetched for the app, however old (no
+// network). False when none was fetched this session. For deciding what Steam
+// may be told when a fresh fetch doesn't fit in the time Steam can wait.
+bool PeekLastKnownCloudState(uint32_t accountId, uint32_t appId, CloudAppState* out,
+                             int64_t* ageMs);
+
+// True while a publish for the app is still running (its barrier not yet released).
+bool IsPublishPending(uint32_t accountId, uint32_t appId);
+
+// Called after any successful cloud state fetch with the cloud CN, from the
+// fetching thread. Lets the RPC layer resume a publish that was cut off.
+using StateLoadedHook = void (*)(uint32_t accountId, uint32_t appId, uint64_t cloudCN);
+void SetStateLoadedHook(StateLoadedHook hook);
 
 CloudAppState MigrateFromLegacy(uint64_t cn,
                                  const std::unordered_map<std::string, FileEntry>& legacyFiles);

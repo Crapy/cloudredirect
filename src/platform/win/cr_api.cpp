@@ -80,6 +80,11 @@ bool CR_HandleCloudRpc(const char* method, uint32_t appId,
 
     using namespace CloudIntercept;
     std::optional<RpcResult> result;
+    // Steam's thread waits for the answer: bound the cloud work it waits on.
+    if (CloudProviderBudget::Active())   // another RPC's budget is still open on this thread
+        LOG("[CR_API] %s app=%u starts inside another Steam-wait budget (%lld ms left)",
+            method, appId, CloudProviderBudget::RemainingMs());
+    CloudProviderBudget::Scope steamWaits(CloudProviderBudget::kSteamWait);
 
     if (strcmp(method, RPC_GET_CHANGELIST) == 0)       result = HandleGetChangelist(appId, fields);
     else if (strcmp(method, RPC_LAUNCH_INTENT) == 0)   result = HandleLaunchIntent(appId, fields);

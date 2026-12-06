@@ -7,6 +7,8 @@
 #include <chrono>
 #include <random>
 #include <fstream>
+#include <filesystem>
+#include <iterator>
 #include <atomic>
 #include <mutex>
 #include <vector>
@@ -141,6 +143,11 @@ void GoogleDriveProvider::InvalidateFolderById(const std::string& folderId) {
 
 GoogleDriveProvider::LookupStatus GoogleDriveProvider::FindDriveFolderStatus(
     const std::string& name, const std::string& parentId, std::string* outId) {
+    switch (UseRememberedFolder(name, parentId, outId)) {
+    case RememberedCheck::Verified: return LookupStatus::Exists;
+    case RememberedCheck::Unknown: return LookupStatus::Error;   // couldn't check now; a search can't either
+    case RememberedCheck::NotUsable: break;                      // search below
+    }
     std::string q = "name='" + EscapeQuery(name) + "'"
                     " and mimeType='application/vnd.google-apps.folder'"
                     " and trashed=false";
@@ -191,15 +198,352 @@ std::string GoogleDriveProvider::FindDriveFolder(const std::string& name,
     return FindDriveFolderStatus(name, parentId, &id) == LookupStatus::Exists ? id : std::string();
 }
 
-GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupRootFolder(std::string* outId) {
+std::shared_ptr<std::timed_mutex> GoogleDriveProvider::LookupGate(const std::string& key) {
+    std::lock_guard<std::mutex> lock(m_lookupGatesMtx);
+    auto& gate = m_lookupGates[key];
+    if (!gate) gate = std::make_shared<std::timed_mutex>();
+    return gate;
+}
+
+// Takes a folder's lookup gate. The holder may be sitting out a rate-limit
+// pause, so a thread Steam is waiting on (budget set) waits only for what is
+// left of its budget; without the gate it reports the lookup as failed.
+static std::unique_lock<std::timed_mutex> EnterLookupGate(
+        const std::shared_ptr<std::timed_mutex>& gate) {
+    std::unique_lock<std::timed_mutex> held(*gate, std::defer_lock);
+    const long long left = CloudProviderBudget::RemainingMs();
+    if (left < 0) held.lock();
+    else (void)held.try_lock_for(std::chrono::milliseconds(left));   // caller checks owns_lock()
+    return held;
+}
+
+bool GoogleDriveProvider::Init(const std::string& configPath) {
+    const bool ok = CloudProviderBase::Init(configPath);
+    if (ok && !configPath.empty()) {
+        const auto slash = configPath.find_last_of("/\\");
+        const std::string dir = slash == std::string::npos ? std::string() : configPath.substr(0, slash + 1);
+        m_idCachePath = dir + "google_drive_ids.json";
+        LoadIdCache();
+    }
+    return ok;
+}
+
+void GoogleDriveProvider::Shutdown() {
+    SaveIdCache();
+    CloudProviderBase::Shutdown();
+}
+
+uint64_t GoogleDriveProvider::RefreshTokenFingerprint() {
+    std::string refresh;
+    {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        refresh = m_tok.refresh;
+    }
+    if (refresh.empty()) return 0;
+    uint64_t h = 1469598103934665603ull;            // FNV-1a 64
+    for (unsigned char c : refresh) { h ^= c; h *= 1099511628211ull; }
+    return h;
+}
+
+void GoogleDriveProvider::LoadIdCache() {
+    if (m_idCachePath.empty()) return;
+    std::ifstream in(m_idCachePath, std::ios::binary);
+    if (!in) return;
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto j = Json::Parse(text);
+    const uint64_t fp = RefreshTokenFingerprint();
+    if (j["version"].integer() != 1 || fp == 0 ||
+        j["account"].str() != std::to_string(fp)) {
+        LOG("[GDrive] Remembered Drive ids belong to another sign-in; not using them");
+        return;
+    }
+    size_t folders = 0, files = 0;
     {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
-        auto it = m_folders.find("root");
-        if (it != m_folders.end()) {
-            if (outId) *outId = it->second;
-            return LookupStatus::Exists;
+        // Folders by "parentId/name" (or "root"): FindDriveFolderStatus checks
+        // each before first use. The "acct_"/"app_" shortcuts are rebuilt from those.
+        for (const auto& [k, v] : j["folders"].objVal)
+            if (!k.empty() && !v.str().empty() && k.rfind("acct_", 0) != 0 && k.rfind("app_", 0) != 0 &&
+                m_rememberedFolders.emplace(k, v.str()).second)
+                ++folders;
+        for (const auto& [k, v] : j["files"].objVal)
+            if (!k.empty() && !v.str().empty() && m_files.emplace(k, v.str()).second) ++files;
+        m_idCacheSavedEntries.store(m_folders.size() + m_files.size(), std::memory_order_release);
+    }
+    LOG("[GDrive] Remembered Drive ids loaded: %zu folders, %zu files", folders, files);
+}
+
+void GoogleDriveProvider::SaveIdCache() {
+    if (m_idCachePath.empty()) return;
+    const uint64_t fp = RefreshTokenFingerprint();
+    if (fp == 0) return;
+    auto j = Json::Object();
+    j.objVal["version"] = Json::Number(1);
+    j.objVal["account"] = Json::String(std::to_string(fp));
+    auto folders = Json::Object();
+    auto files = Json::Object();
+    size_t entries = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        for (const auto& [k, v] : m_rememberedFolders) folders.objVal[k] = Json::String(v);
+        for (const auto& [k, v] : m_folders)
+            if (!m_createdFolderIds.count(v)) folders.objVal[k] = Json::String(v);
+        for (const auto& [k, v] : m_files) files.objVal[k] = Json::String(v);
+        entries = m_folders.size() + m_files.size();
+    }
+    j.objVal["folders"] = std::move(folders);
+    j.objVal["files"] = std::move(files);
+    const std::string tmp = m_idCachePath + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        const std::string text = Json::Stringify(j);
+        out.write(text.data(), (std::streamsize)text.size());
+        if (!out) return;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, m_idCachePath, ec);
+    if (ec) {
+        std::filesystem::remove(m_idCachePath, ec);
+        std::filesystem::rename(tmp, m_idCachePath, ec);
+    }
+    m_idCacheSavedEntries.store(entries, std::memory_order_release);
+    m_idCacheSavedMs.store((uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_release);
+}
+
+// Saves at most once a minute, and only when ids were found since the last save.
+void GoogleDriveProvider::MaybeSaveIdCache() {
+    size_t entries;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        entries = m_folders.size() + m_files.size();
+    }
+    if (entries == m_idCacheSavedEntries.load(std::memory_order_acquire)) return;
+    const uint64_t now = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now - m_idCacheSavedMs.load(std::memory_order_acquire) < 60000) return;
+    SaveIdCache();
+}
+
+GoogleDriveProvider::RememberedCheck GoogleDriveProvider::UseRememberedFolder(
+        const std::string& name, const std::string& parentId, std::string* outId) {
+    const std::string key = parentId.empty() ? (name == "CloudRedirect" ? std::string("root") : std::string())
+                                             : parentId + "/" + name;
+    if (key.empty()) return RememberedCheck::NotUsable;
+    std::string id;
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        auto it = m_rememberedFolders.find(key);
+        if (it == m_rememberedFolders.end()) return RememberedCheck::NotUsable;
+        id = it->second;
+    }
+    // One metadata read, not a search (searches have the tighter quota).
+    auto r = ApiGet("/drive/v3/files/" + id + "?fields=id,name,trashed,parents");
+    if (r.status == 0 || IsRateLimited(r.status, r.body) || r.status >= 500)
+        return RememberedCheck::Unknown;                   // keep it for a later try
+    bool ok = r.status == 200;
+    if (ok) {
+        auto j = Json::Parse(r.body);
+        ok = j["name"].str() == name && !j["trashed"].boolean();
+        if (ok && !parentId.empty()) {
+            bool inParent = false;
+            for (const auto& p : j["parents"].arrVal) inParent = inParent || p.str() == parentId;
+            ok = inParent;
         }
     }
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        m_rememberedFolders.erase(key);                    // checked: trusted below or dropped
+    }
+    if (!ok) {
+        LOG("[GDrive] Remembered folder '%s' (%s) changed on Drive (HTTP %d); searching again",
+            name.c_str(), id.c_str(), r.status);
+        return RememberedCheck::NotUsable;
+    }
+    if (!parentId.empty()) CacheFolderChild(parentId, name, id);
+    if (outId) *outId = id;
+    return RememberedCheck::Verified;
+}
+
+// Adds the wait for quota units (a search's 100 per call) to the base pacing.
+uint64_t GoogleDriveProvider::PacingDelayMs(int calls) const {
+    const uint64_t base = CloudProviderBase::PacingDelayMs(calls);
+    if (calls <= 0) return base;
+    double have, rate;
+    {
+        std::lock_guard<std::mutex> lock(m_unitsMtx);
+        rate = m_unitsPerMinute;
+        if (rate <= 0) return base;
+        const uint64_t now = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        have = m_unitsTick ? (std::min)(m_unitsBurst,
+                                        m_units + (double)(now - m_unitsTick) * rate / 60000.0)
+                           : m_units;
+    }
+    const double need = 100.0 * calls - have;
+    const uint64_t unitsWait = need > 0 ? (uint64_t)(need * 60000.0 / rate) : 0;
+    return (std::max)(base, unitsWait);
+}
+
+uint32_t GoogleDriveProvider::QueryCost(const std::string& method, const std::string& path) {
+    if (method == "GET") {
+        if (path.find("alt=media") != std::string::npos) return 200;    // download
+        if (path.rfind("/drive/v3/files?", 0) == 0) return 100;          // files.list (search)
+        return 5;                                                         // metadata read
+    }
+    return 50;                                                            // create, update, delete
+}
+
+// clasp's "Total Query Cost" quota charges each call by type: take its cost
+// from a budget refilling at m_unitsPerMinute, waiting when it's short. Calls
+// Steam is waiting on go first and give up instead of outlasting their budget;
+// low-priority calls (stats) go last; at shutdown nothing waits.
+void GoogleDriveProvider::OnQuotaRejected() {
+    std::lock_guard<std::mutex> lock(m_unitsMtx);
+    if (m_unitsPerMinute <= 0) return;
+    const double before = m_unitsPerMinute;
+    m_unitsPerMinute = (std::max)(kMinUnitsPerMinute, m_unitsPerMinute / 2);
+    m_units = (std::min)(m_units, 0.0);                    // nothing saved up after a rejection
+    LOG("[GDrive] Quota shared or exceeded: budget %.0f -> %.0f units a minute",
+        before, m_unitsPerMinute);
+}
+
+void GoogleDriveProvider::OnRequestAccepted() {
+    std::lock_guard<std::mutex> lock(m_unitsMtx);
+    if (m_unitsPerMinute <= 0 || m_unitsPerMinute >= m_unitsCeiling) return;
+    m_unitsPerMinute = (std::min)(m_unitsCeiling, m_unitsPerMinute + kUnitsRecoveryPerCall);
+}
+
+bool GoogleDriveProvider::ThrottleQuery(const std::string& method, const std::string& path) {
+    {
+        std::lock_guard<std::mutex> lock(m_unitsMtx);
+        if (m_unitsPerMinute <= 0) return true;
+    }
+    using namespace std::chrono;
+    const double cost = QueryCost(method, path);
+    const bool urgent = CloudProviderBudget::Active() || CloudProviderPriority::Active();
+    const bool critical = CloudProviderPriority::IsCritical();
+    const bool low = !urgent && CloudProviderPriority::IsLow();
+    struct WaiterMark {
+        std::atomic<int>* a;
+        std::atomic<int>* b;
+        std::atomic<int>* c;
+        ~WaiterMark() {
+            if (a) a->fetch_sub(1, std::memory_order_acq_rel);
+            if (b) b->fetch_sub(1, std::memory_order_acq_rel);
+            if (c) c->fetch_sub(1, std::memory_order_acq_rel);
+        }
+    } mark{low ? nullptr : &m_unitWaiters, urgent ? &m_unitUrgentWaiters : nullptr,
+           critical ? &m_unitCriticalWaiters : nullptr};
+    if (mark.a) mark.a->fetch_add(1, std::memory_order_acq_rel);
+    if (mark.b) mark.b->fetch_add(1, std::memory_order_acq_rel);
+    if (mark.c) mark.c->fetch_add(1, std::memory_order_acq_rel);
+    for (;;) {
+        if (CloudProviderStop::Requested()) return true;
+        if (!critical && m_unitCriticalWaiters.load(std::memory_order_acquire) > 0) {
+            std::this_thread::sleep_for(milliseconds(50));          // a save goes first
+            continue;
+        }
+        if (!urgent && m_unitUrgentWaiters.load(std::memory_order_acquire) > 0) {
+            std::this_thread::sleep_for(milliseconds(50));          // a Steam call goes first
+            continue;
+        }
+        if (low && m_unitWaiters.load(std::memory_order_acquire) > 0) {
+            std::this_thread::sleep_for(milliseconds(100));         // stats go last
+            continue;
+        }
+        double waitMs;
+        {
+            std::lock_guard<std::mutex> lock(m_unitsMtx);
+            const uint64_t now = (uint64_t)duration_cast<milliseconds>(
+                steady_clock::now().time_since_epoch()).count();
+            if (m_unitsTick == 0) m_unitsTick = now;
+            const double perMs = m_unitsPerMinute / 60000.0;
+            m_units = (std::min)(m_unitsBurst, m_units + (double)(now - m_unitsTick) * perMs);
+            m_unitsTick = now;
+            if (m_units >= cost) {
+                m_units -= cost;
+                return true;
+            }
+            waitMs = (cost - m_units) / perMs;
+        }
+        if (CloudProviderBudget::WouldExceed((long long)waitMs)) {
+            LOG("[GDrive] Quota units for this call free up in %.0f ms, later than Steam can "
+                "wait; not sending", waitMs);
+            return false;
+        }
+        std::this_thread::sleep_for(milliseconds((uint64_t)(std::min)(waitMs, 250.0) + 1));
+    }
+}
+
+std::string GoogleDriveProvider::ProbeQuota(const std::string& kind, const std::string& fileId,
+                                            int maxCalls) {
+    auto result = Json::Object();
+    result.objVal["kind"] = Json::String(kind);
+    std::string path;
+    if (kind == "search") {
+        const std::string q = "name='CloudRedirect' and mimeType='application/vnd.google-apps.folder'"
+                              " and trashed=false and 'root' in parents";
+        path = "/drive/v3/files?q=" + UrlEncode(q) + "&fields=files(id)&pageSize=10";
+    } else if (kind == "get" && !fileId.empty()) {
+        path = "/drive/v3/files/" + UrlEncode(fileId) + "?fields=id";
+    } else {
+        result.objVal["error"] = Json::String("kind must be 'search', or 'get' with a file id");
+        return Json::Stringify(result);
+    }
+    int sent = 0, accepted = 0, lastStatus = 0;
+    std::string folderId, rejection;
+    const auto start = std::chrono::steady_clock::now();
+    while (sent < maxCalls) {
+        const std::string token = GetAccessToken();
+        if (token.empty()) {
+            result.objVal["error"] = Json::String("no access token");
+            break;
+        }
+        auto r = m_transport->Request("GET", ApiHost(), path, "",
+                                      {"Authorization: Bearer " + token});
+        ++sent;
+        lastStatus = r.status;
+        if (IsRateLimited(r.status, r.body)) {
+            rejection = r.body.substr(0, 400);
+            break;
+        }
+        if (r.status != 200) break;
+        ++accepted;
+        if (kind == "search" && folderId.empty()) {
+            auto j = Json::Parse(r.body);
+            if (j["files"].size() > 0) folderId = j["files"][(size_t)0]["id"].str();
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    result.objVal["sent"] = Json::Number(sent);
+    result.objVal["accepted"] = Json::Number(accepted);
+    result.objVal["last_status"] = Json::Number(lastStatus);
+    result.objVal["seconds"] = Json::Number((double)std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - start).count());
+    Json::Value limited;
+    limited.type = Json::Type::Bool;
+    limited.boolVal = !rejection.empty();
+    result.objVal["rate_limited"] = limited;
+    if (!rejection.empty()) result.objVal["rejection"] = Json::String(rejection);
+    if (!folderId.empty()) result.objVal["folder_id"] = Json::String(folderId);
+    return Json::Stringify(result);
+}
+
+GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupRootFolder(std::string* outId) {
+    auto findCached = [&]() {
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        auto it = m_folders.find("root");
+        if (it == m_folders.end()) return false;
+        if (outId) *outId = it->second;
+        return true;
+    };
+    if (findCached()) return LookupStatus::Exists;
+    auto gate = LookupGate("root");
+    auto single = EnterLookupGate(gate);
+    if (!single.owns_lock()) return LookupStatus::Error;   // Steam can't wait longer
+    if (findCached()) return LookupStatus::Exists;   // resolved while we waited
 
     std::string id;
     auto status = FindDriveFolderStatus("CloudRedirect", "", &id);
@@ -215,20 +559,30 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupAccountFolder(uint3
                                                                             std::string* outId) {
     static constexpr auto kNegativeCacheTTL = std::chrono::minutes(5);
     std::string key = "acct_" + std::to_string(accountId);
-    {
+    auto findCached = [&](LookupStatus* out) {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
         auto it = m_folders.find(key);
         if (it != m_folders.end()) {
             if (outId) *outId = it->second;
-            return LookupStatus::Exists;
+            *out = LookupStatus::Exists;
+            return true;
         }
         auto neg = m_missingFolders.find(key);
         if (neg != m_missingFolders.end()) {
-            if (std::chrono::steady_clock::now() - neg->second < kNegativeCacheTTL)
-                return LookupStatus::Missing;
+            if (std::chrono::steady_clock::now() - neg->second < kNegativeCacheTTL) {
+                *out = LookupStatus::Missing;
+                return true;
+            }
             m_missingFolders.erase(neg);
         }
-    }
+        return false;
+    };
+    LookupStatus cached;
+    if (findCached(&cached)) return cached;
+    auto gate = LookupGate(key);
+    auto single = EnterLookupGate(gate);
+    if (!single.owns_lock()) return LookupStatus::Error;   // Steam can't wait longer
+    if (findCached(&cached)) return cached;            // resolved while we waited
 
     std::string rootId;
     auto rootStatus = LookupRootFolder(&rootId);
@@ -252,20 +606,30 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::LookupAppFolder(uint32_t 
                                                                         std::string* outId) {
     static constexpr auto kNegativeCacheTTL = std::chrono::minutes(5);
     std::string key = "app_" + std::to_string(accountId) + "_" + std::to_string(appId);
-    {
+    auto findCached = [&](LookupStatus* out) {
         std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
         auto it = m_folders.find(key);
         if (it != m_folders.end()) {
             if (outId) *outId = it->second;
-            return LookupStatus::Exists;
+            *out = LookupStatus::Exists;
+            return true;
         }
         auto neg = m_missingFolders.find(key);
         if (neg != m_missingFolders.end()) {
-            if (std::chrono::steady_clock::now() - neg->second < kNegativeCacheTTL)
-                return LookupStatus::Missing;
+            if (std::chrono::steady_clock::now() - neg->second < kNegativeCacheTTL) {
+                *out = LookupStatus::Missing;
+                return true;
+            }
             m_missingFolders.erase(neg); // expired
         }
-    }
+        return false;
+    };
+    LookupStatus cached;
+    if (findCached(&cached)) return cached;
+    auto gate = LookupGate(key);
+    auto single = EnterLookupGate(gate);
+    if (!single.owns_lock()) return LookupStatus::Error;   // Steam can't wait longer
+    if (findCached(&cached)) return cached;            // resolved while we waited
 
     std::string accountFolder;
     auto accountStatus = LookupAccountFolder(accountId, &accountFolder);
@@ -301,6 +665,11 @@ std::string GoogleDriveProvider::CreateDriveFolder(const std::string& name,
     if (r.status < 200 || r.status >= 300) {
         LOG("[GDrive] CreateFolder '%s' failed: HTTP %d", name.c_str(), r.status);
         return {};
+    }
+    {
+        const std::string created = Json::Parse(r.body)["id"].str();
+        std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+        if (!created.empty()) m_createdFolderIds.insert(created);
     }
     auto id = Json::Parse(r.body)["id"].str();
     LOG("[GDrive] CreateFolder '%s' -> %s (HTTP %d)", name.c_str(), id.c_str(), r.status);
@@ -443,7 +812,21 @@ GoogleDriveProvider::LookupStatus GoogleDriveProvider::ResolveSubfolders(
             }
 
             std::string id;
-            const auto found = FindDriveFolderStatus(seg, current, &id);
+            LookupStatus found;
+            {
+                // One lookup per folder at a time; released before any create
+                // below (which takes m_folderCreateMtx) so lock order stays simple.
+                auto gate = LookupGate(cacheKey);
+                auto single = EnterLookupGate(gate);
+                if (!single.owns_lock()) return LookupStatus::Error;   // Steam can't wait longer
+                bool resolved = false;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(m_folderMtx);
+                    auto it = m_folders.find(cacheKey);
+                    if (it != m_folders.end()) { id = it->second; resolved = true; }
+                }
+                found = resolved ? LookupStatus::Exists : FindDriveFolderStatus(seg, current, &id);
+            }
             // A failed lookup is neither "missing" (callers would re-upload a
             // blob that may exist) nor a reason to create (duplicate folder).
             if (found == LookupStatus::Error) return LookupStatus::Error;
@@ -576,8 +959,9 @@ bool GoogleDriveProvider::ListRecursive(const std::string& folderId, const std::
 }
 
 std::optional<std::vector<uint8_t>>
-GoogleDriveProvider::DownloadFileById(const std::string& fileId) {
+GoogleDriveProvider::DownloadFileById(const std::string& fileId, int* outStatus) {
     auto r = ApiGet("/drive/v3/files/" + fileId + "?alt=media");
+    if (outStatus) *outStatus = r.status;
     if (r.status != 200) {
         LOG("[GDrive] DownloadFileById: HTTP %d", r.status);
         return std::nullopt;
@@ -815,13 +1199,14 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
             int baseMs = 1000 * (1 << (attempt - 1)); // 1s, 2s, 4s, 8s
             int jitter = std::uniform_int_distribution<int>(0, baseMs / 2)(rng);
             int delayMs = baseMs + jitter;
+            if (CloudProviderBudget::WouldExceed(delayMs)) break;  // Steam is waiting
             LOG("[GDrive] Upload backoff attempt %d, waiting %dms", attempt + 1, delayMs);
             std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
             token = GetAccessToken();
             if (token.empty()) return UploadStatus::Error;
             uploadHdrs[0] = "Authorization: Bearer " + token;
         }
-        ThrottleApiCall();
+        if (!ThrottleQuery(method, path) || !ThrottleApiCall()) { r = {}; break; }
         r = Request(method, "www.googleapis.com", path, body, uploadHdrs);
         bool rateLimited = IsRateLimited(r.status, r.body);
         bool timedOut = (r.status == 0);
@@ -831,7 +1216,7 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::UploadOrUpdate(
         }
         if (rateLimited) {
             g_rateLimitHits.fetch_add(1, std::memory_order_relaxed);
-            NoteRateLimited();
+            NoteRateLimited(IsPerMinuteQuota(r.body) ? kPerMinuteQuotaPauseMs : 0);
         }
         LOG("[GDrive] Upload %s (attempt %d, HTTP %d)",
             rateLimited ? "rate limited" : "timeout", attempt + 1, r.status);
@@ -885,18 +1270,19 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (attempt > 0) {
             if (CloudProviderStop::Requested()) break;   // shutting down: no backoff
+            if (CloudProviderBudget::WouldExceed(attempt * 1000LL)) break;  // Steam is waiting
             std::this_thread::sleep_for(std::chrono::seconds(attempt));
             token = GetAccessToken();
             if (token.empty()) return UploadStatus::Error;
             initHdrs[0] = "Authorization: Bearer " + token;
         }
-        ThrottleApiCall();
+        if (!ThrottleQuery(method, initPath) || !ThrottleApiCall()) { initResp = {}; break; }
         initResp = Request(method, "www.googleapis.com", initPath, metaJson, initHdrs);
         if (!IsRateLimited(initResp.status, initResp.body)) {
             if (initResp.status != 0) NoteRequestSucceeded();
             break;
         }
-        NoteRateLimited();
+        NoteRateLimited(IsPerMinuteQuota(initResp.body) ? kPerMinuteQuotaPauseMs : 0);
         LOG("[GDrive] Rate limited (resumable init attempt %d), backing off %ds",
             attempt + 1, attempt + 1);
     }
@@ -929,12 +1315,14 @@ GoogleDriveProvider::UploadStatus GoogleDriveProvider::ResumableUpload(
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (attempt > 0) {
             if (CloudProviderStop::Requested()) break;   // shutting down: no backoff
+            if (CloudProviderBudget::WouldExceed(attempt * 2000LL)) break;  // Steam is waiting
             std::this_thread::sleep_for(std::chrono::seconds(attempt * 2));
         }
-        ThrottleApiCall();
+        if (!ThrottleQuery("PUT", sessionUrl) || !ThrottleApiCall()) { dataResp = {}; break; }
         dataResp = RequestUrl("PUT", sessionUrl, dataBody, dataHdrs);
         const bool dataRateLimited = IsRateLimited(dataResp.status, dataResp.body);
-        if (dataRateLimited) NoteRateLimited();
+        if (dataRateLimited)
+            NoteRateLimited(IsPerMinuteQuota(dataResp.body) ? kPerMinuteQuotaPauseMs : 0);
         else if (dataResp.status != 0) NoteRequestSucceeded();
         if (dataResp.status == 200 || dataResp.status == 201) break;
         if (!dataRateLimited &&
@@ -1152,6 +1540,30 @@ bool GoogleDriveProvider::Upload(const std::string& path,
     return ok;
 }
 
+static bool IsContentAddressedPath(const std::string& path) {
+    const auto slash = path.rfind('/');
+    const std::string leaf = slash == std::string::npos ? path : path.substr(slash + 1);
+    return leaf.size() == 40 && leaf.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+// Upload() searches for the file before creating it and once more afterwards to
+// settle duplicates. For a blob named by its SHA that CheckExists just reported
+// missing, both are wasted searches (clasp's quota allows ~10 a minute): any
+// duplicate a concurrent upload creates is byte-identical, and reads settle it.
+bool GoogleDriveProvider::UploadNewBlob(const std::string& path, const uint8_t* data, size_t len) {
+    uint32_t accountId, appId;
+    std::string relFilename;
+    if (!ParsePath(path, accountId, appId, relFilename) || relFilename.empty()) return false;
+    std::string parentId, leafName;
+    if (ResolvePath(accountId, appId, relFilename, parentId, leafName, /*create=*/true) !=
+        LookupStatus::Exists)
+        return false;
+    const bool ok = UploadOrUpdate(leafName, parentId, data, len, 0, std::string()) ==
+                    UploadStatus::Success;
+    if (ok) LOG("[GDriveProvider] Uploaded %s (%zu bytes, new blob)", path.c_str(), len);
+    return ok;
+}
+
 bool GoogleDriveProvider::UploadBatch(const std::vector<UploadItem>& items) {
     // Drive has no batch upload API. Parallel workers mirror native (10 max, MB-capped).
     if (items.empty()) return true;
@@ -1185,11 +1597,14 @@ bool GoogleDriveProvider::UploadBatch(const std::vector<UploadItem>& items) {
             bool ok = false;
             try {
                 // CAS dedup: skip upload if blob already exists (mirrors native EResult-29).
-                if (CheckExists(item.path) == ExistsStatus::Exists) {
+                const auto exists = CheckExists(item.path);
+                if (exists == ExistsStatus::Exists) {
                     dedupSkips.fetch_add(1, std::memory_order_relaxed);
                     ok = true;  // already durable; nothing to roll back
                 } else {
-                    ok = Upload(item.path, item.data.data(), item.data.size());
+                    ok = (exists == ExistsStatus::Missing && IsContentAddressedPath(item.path))
+                        ? UploadNewBlob(item.path, item.data.data(), item.data.size())
+                        : Upload(item.path, item.data.data(), item.data.size());
                     if (ok) {
                         std::lock_guard<std::mutex> lk(doneMtx);
                         uploadedPaths.push_back(item.path);
@@ -1273,6 +1688,33 @@ bool GoogleDriveProvider::Download(const std::string& path,
     if (status != LookupStatus::Exists) {
         LOG("[GDriveProvider] Download: lookup failed for '%s'", path.c_str());
         return false;
+    }
+
+    MaybeSaveIdCache();
+    // A content-addressed blob (leaf = 40-hex SHA) never changes and every copy
+    // is identical (callers verify the SHA), so download it by a Drive id found
+    // earlier and skip the name search; a stale id (blob deleted) answers 404
+    // and falls back to the search. Mutable files (state, CN) always search:
+    // the search also settles duplicate copies (newest wins), which a stored id
+    // would bypass.
+    const bool contentAddressed = leafName.size() == 40 &&
+        leafName.find_first_not_of("0123456789abcdef") == std::string::npos;
+    if (contentAddressed) {
+        const std::string knownId = GetCachedFileId(leafName, parentId);
+        if (!knownId.empty()) {
+            int status = 0;
+            auto known = DownloadFileById(knownId, &status);
+            if (known.has_value()) {
+                outData = std::move(known.value());
+                LOG("[GDriveProvider] Downloaded %s (%zu bytes, known id)", path.c_str(), outData.size());
+                return true;
+            }
+            if (status != 404) {      // not sent, rate limited or a server error: id still good
+                LOG("[GDriveProvider] Download: lookup failed for '%s' (HTTP %d)", path.c_str(), status);
+                return false;
+            }
+            InvalidateFileChild(parentId, leafName);   // deleted or replaced: search again
+        }
     }
 
     std::string fileId;

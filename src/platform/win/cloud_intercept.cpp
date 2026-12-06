@@ -1787,6 +1787,18 @@ static bool WriteResponseHeader(void* respHeader, int32_t eresult = 1) {
 // Returns std::nullopt if the method is not a recognized Cloud RPC we handle.
 static std::optional<RpcResult> DispatchCloudRpc(
     const char* method, uint32_t appId, const std::vector<PB::Field>& reqBody) {
+    // Steam's thread waits for the answer: bound the cloud work it waits on.
+    // An upload batch on Steam's job coroutine yields while it waits, so it can
+    // wait as long as a rate-limited cloud fetch needs (the other build waited
+    // without any limit); everything else keeps the short cap.
+    const bool batch = strcmp(method, RPC_BEGIN_BATCH) == 0 ||
+                       strcmp(method, RPC_COMPLETE_BATCH) == 0;
+    const bool canYield = batch && CoopYield::HasYieldHook() && CoroutineActiveNow();
+    if (CloudProviderBudget::Active())   // another RPC's budget is still open on this thread
+        LOG("[VtHook] %s app=%u starts inside another Steam-wait budget (%lld ms left)",
+            method, appId, CloudProviderBudget::RemainingMs());
+    CloudProviderBudget::Scope steamWaits(canYield ? CloudProviderBudget::kSteamWaitYielding
+                                                   : CloudProviderBudget::kSteamWait);
     if (strcmp(method, RPC_GET_CHANGELIST) == 0)       return HandleGetChangelist(appId, reqBody);
     if (strcmp(method, RPC_LAUNCH_INTENT) == 0)        return HandleLaunchIntent(appId, reqBody);
     if (strcmp(method, RPC_SUSPEND_SESSION) == 0)      return HandleSuspendSession(appId, reqBody);
@@ -3947,6 +3959,12 @@ static std::string ComputeFileSHA256(const std::string& path) {
     return result;
 }
 
+// LuaTools checks Steam's cloud_redirect.dll for this exact UTF-16 text every
+// time it starts, and replaces a DLL that lacks it with a download of its own
+// build. Carrying the text keeps this build in place. It is never read: this
+// DLL's updates come from Crapy/cloudredirect (see TryAutoUpdateDll).
+static const wchar_t kLuaToolsCompatMarker[] = L"/repos/madoiscool/CloudRedirect/releases";
+
 static void TryAutoUpdateDll() {
     LOG("[AutoUpdate] Checking for DLL update (local version: %s)...", CR_RELEASE_VERSION);
 
@@ -4749,11 +4767,17 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         LOG("[NS] No config.json at %s -- local-only mode", configPath.c_str());
     }
 
+    // Keep the LuaTools marker in the image; the linker drops unreferenced data.
+    { const wchar_t* volatile keep = kLuaToolsCompatMarker; (void)keep; }
+
     CloudStorage::Init(cloudRoot, std::move(provider));
     SaveSnapshots::Init(cloudRoot, snapshotKeep);
     LOG("[NS] Save snapshots: keeping %d automatic snapshot(s) per game",
         SaveSnapshots::KeepAuto());
     g_startupMetadataScheduled.store(false);
+
+    // Publish a save whose publish was cut off as soon as a fetch sees the cloud behind.
+    CloudIntercept::InstallCatchUpPublishOnFetch();
 
     // Native stats / playtime store (cloud-backed). Must come after CloudStorage.
     // Stats sync as one account-wide blob at <accountId>/0/stats.json (appId ->
@@ -4761,6 +4785,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
     StatsStore::SetCloudProvider(
         // pullAll: one download of the account blob, split into per-app entries.
         [](uint32_t accountId, std::unordered_map<uint32_t, std::string>& out) -> bool {
+            CloudProviderPriority::LowScope statsCanWait;   // never ahead of saves
             if (accountId == 0) return false;
             std::vector<uint8_t> data;
             auto fetch = CloudStorage::FetchCloudMetadataStatus(
@@ -4782,6 +4807,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         // pushAll: RMW-merge our snapshot onto the live blob (don't clobber
         // another device) and upload once; skip if nothing changed.
         [](uint32_t accountId, const std::unordered_map<uint32_t, std::string>& all, const std::unordered_set<uint32_t>& resetApps) {
+            CloudProviderPriority::LowScope statsCanWait;   // never ahead of saves
             // This runs on a detached worker (off Steam's net thread). Register
             // with the in-flight drain so CloudStorage::Shutdown waits for the
             // provider read below before tearing g_provider down (UAF guard).
@@ -4792,9 +4818,17 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
             // Read the current account blob as the merge base.
             Json::Value root = Json::Object();
             std::vector<uint8_t> cur;
-            if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
-                    accountId, CloudIntercept::kAccountScopeAppId, "stats.json",
-                    nullptr, cur) && !cur.empty()) {
+            const auto fetch = CloudStorage::FetchCloudMetadataStatus(
+                accountId, CloudIntercept::kAccountScopeAppId, "stats.json", cur);
+            if (fetch == CloudStorage::MetadataFetch::Error) {
+                // A failed read (rate limited, offline, shutting down) is not an
+                // empty blob: merging into {} and uploading would drop other
+                // devices' entries. Keep these changes for the next push.
+                LOG("[Stats] Account blob read failed; keeping changes for the next push");
+                StatsStore::RequeueAccountPush(accountId, resetApps);
+                return;
+            }
+            if (fetch == CloudStorage::MetadataFetch::Ok && !cur.empty()) {
                 Json::Value parsed = Json::Parse(
                     std::string(reinterpret_cast<const char*>(cur.data()), cur.size()));
                 if (parsed.type == Json::Type::Object) root = std::move(parsed);
@@ -4830,6 +4864,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         },
         // pullLegacy: read one app's old per-app blob for migration into the account blob.
         [](uint32_t accountId, uint32_t appId) -> std::string {
+            CloudProviderPriority::LowScope statsCanWait;   // never ahead of saves
             CloudStorage::InflightSyncScope guard;
             if (!guard.entered) return std::string();
             if (accountId == 0) return std::string();
@@ -4841,6 +4876,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         },
         // pullLegacyPlaytime: read one app's first-format Playtime/<appId>.bin from cloud.
         [](uint32_t accountId, uint32_t appId) -> std::string {
+            CloudProviderPriority::LowScope statsCanWait;   // never ahead of saves
             CloudStorage::InflightSyncScope guard;
             if (!guard.entered) return std::string();
             if (accountId == 0) return std::string();
@@ -6813,6 +6849,13 @@ void Shutdown() {
 
 static void ShutdownImpl() {
     g_shuttingDown.store(true);
+    // Stop the stats seed between per-app cloud requests, so the bounded
+    // bg-thread join below is not spent waiting on the rest of the app list,
+    // and stop provider retries so every remaining request (stats push, lua
+    // upload, queue drain) skips rate-limit backoff and fails fast instead.
+    // Failed uploads stay journaled and are retried next session.
+    StatsStore::RequestStop();
+    CloudProviderStop::Request();
 
     // Drain in-flight hook calls (HookGuard refcount) before restoring any
     // patched slot, including the recv-pkt slot which has its own install path.

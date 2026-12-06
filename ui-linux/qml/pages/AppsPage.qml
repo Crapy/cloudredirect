@@ -146,7 +146,8 @@ Page {
             Label {
                 text: {
                     var provider = backend ? backend.providerName : "local"
-                    if (provider === "gdrive" || provider === "onedrive" || provider === "r2")
+                    if (provider === "gdrive" || provider === "onedrive" || provider === "pcloud" ||
+                            provider === "r2" || provider === "s3")
                         return "The cloud copy in " + formatProviderName(provider) + " will also be deleted."
                     return ""
                 }

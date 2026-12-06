@@ -9,8 +9,17 @@ internal static class EmbeddedCli
     private const string CliResourceName = "cloud_redirect_cli.exe";
     private const string DllResourceName = "cloud_redirect.dll";
     private static string? _cachedExtractedPath;
+    // Callers run on worker threads, sometimes several at once; two concurrent
+    // extractions would race on the same temp files and one would throw.
+    private static readonly object _extractLock = new();
 
     public static string? EnsureExtracted()
+    {
+        lock (_extractLock)
+            return EnsureExtractedLocked();
+    }
+
+    private static string? EnsureExtractedLocked()
     {
         if (_cachedExtractedPath != null && File.Exists(_cachedExtractedPath))
             return _cachedExtractedPath;

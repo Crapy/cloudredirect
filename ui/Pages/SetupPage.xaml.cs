@@ -445,7 +445,7 @@ public partial class SetupPage : Page
             bool providerReady = false;
             var existingConfig = Services.SteamDetector.ReadConfig();
             if (existingConfig != null &&
-                existingConfig.Provider is "gdrive" or "onedrive" &&
+                existingConfig.Provider is "gdrive" or "onedrive" or "pcloud" &&
                 !string.IsNullOrEmpty(existingConfig.TokenPath))
             {
                 var tokenStatus = Services.OAuthService.CheckTokenStatus(existingConfig.TokenPath);

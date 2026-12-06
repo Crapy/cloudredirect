@@ -178,6 +178,14 @@ static HttpUtil::HttpResp CurlRequest(const char* logTag, const char* method,
         return resp;
     }
 
+    // A provider that answers uploads slowly (pCloud) asks for a longer reply
+    // wait. CURLOPT_TIMEOUT covers the whole transfer, so allow the upload
+    // itself 10 s on top of that wait.
+    if (!body.empty() && opts && opts->uploadReplyTimeoutMs > 0) {
+        const long want = (long)((opts->uploadReplyTimeoutMs + 999) / 1000) + 10;
+        if (want > timeout) timeout = want;
+    }
+
     bool allowHttp = opts && opts->allowInsecureHttp;
     if (url.substr(0, 8) != "https://" && !(allowHttp && url.substr(0, 7) == "http://")) {
         LOG("%s BLOCKED non-HTTPS: %s", logTag, url.c_str());

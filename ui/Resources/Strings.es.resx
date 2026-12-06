@@ -425,7 +425,7 @@ Si omites esto, las partidas se almacenarán localmente en tu carpeta de Steam.<
     <value>Proveedor de nube</value>
   </data>
   <data name="CloudProvider_Description" xml:space="preserve">
-    <value>Configura tu proveedor de Steam Cloud. Google Drive, OneDrive, Cloudflare R2, proveedores S3 genéricos o una carpeta local.</value>
+    <value>Configura tu proveedor de Steam Cloud. Google Drive, OneDrive, pCloud, Cloudflare R2, proveedores S3 genéricos o una carpeta local.</value>
   </data>
   <data name="CloudProvider_Provider" xml:space="preserve">
     <value>Proveedor</value>
@@ -435,6 +435,9 @@ Si omites esto, las partidas se almacenarán localmente en tu carpeta de Steam.<
   </data>
   <data name="CloudProvider_OneDrive" xml:space="preserve">
     <value>OneDrive</value>
+  </data>
+  <data name="CloudProvider_PCloud" xml:space="preserve">
+    <value>pCloud</value>
   </data>
   <data name="CloudProvider_FolderMappedDrive" xml:space="preserve">
     <value>Carpeta / Unidad asignada</value>
@@ -1187,6 +1190,9 @@ Esto puede causar pérdida de datos en algunos casos.
   </data>
   <data name="Provider_OneDrive" xml:space="preserve">
     <value>OneDrive</value>
+  </data>
+  <data name="Provider_PCloud" xml:space="preserve">
+    <value>pCloud</value>
   </data>
   <data name="Provider_FolderNetworkDrive" xml:space="preserve">
     <value>Carpeta / Unidad de red</value>
@@ -1961,5 +1967,273 @@ Esto puede causar pérdida de datos en algunos casos.
   </data>
   <data name="Migration_ScanningSource" xml:space="preserve">
     <value>Escaneando proveedor de origen...</value>
+  </data>
+  <data name="Nav_Snapshots" xml:space="preserve">
+    <value>Instantáneas</value>
+  </data>
+  <data name="Snapshots_Title" xml:space="preserve">
+    <value>Instantáneas</value>
+  </data>
+  <data name="Snapshots_Description" xml:space="preserve">
+    <value>CloudRedirect guarda una instantánea de la partida de cada juego tras cada sincronización con la nube. Elige un juego para ver sus instantáneas, crear una o restaurar una partida anterior.</value>
+  </data>
+  <data name="Snapshots_SearchPlaceholder" xml:space="preserve">
+    <value>Buscar por nombre o App ID...</value>
+  </data>
+  <data name="Snapshots_Refresh" xml:space="preserve">
+    <value>Actualizar</value>
+  </data>
+  <data name="Snapshots_Back" xml:space="preserve">
+    <value>Atrás</value>
+  </data>
+  <data name="Snapshots_SnapshotNow" xml:space="preserve">
+    <value>Crear instantánea</value>
+  </data>
+  <data name="Snapshots_Restore" xml:space="preserve">
+    <value>Restaurar</value>
+  </data>
+  <data name="Snapshots_DeleteTooltip" xml:space="preserve">
+    <value>Eliminar esta instantánea</value>
+  </data>
+  <data name="Snapshots_Loading" xml:space="preserve">
+    <value>Cargando instantáneas...</value>
+  </data>
+  <data name="Snapshots_NoneForGame" xml:space="preserve">
+    <value>Este juego aún no tiene instantáneas.
+
+CloudRedirect crea una automáticamente tras cada sincronización, o usa Crear instantánea.</value>
+  </data>
+  <data name="Snapshots_NoGames" xml:space="preserve">
+    <value>No se encontraron juegos.
+
+Los juegos aparecen aquí cuando CloudRedirect sincroniza sus partidas.</value>
+  </data>
+  <data name="Snapshots_NoMatch" xml:space="preserve">
+    <value>Ningún juego coincide con "{0}"</value>
+  </data>
+  <data name="Snapshots_KeepTitle" xml:space="preserve">
+    <value>Instantáneas a conservar por juego</value>
+  </data>
+  <data name="Snapshots_KeepDescription" xml:space="preserve">
+    <value>Cuántas instantáneas automáticas conservar por juego; las más antiguas se eliminan primero. 0 desactiva las instantáneas automáticas. Las instantáneas manuales y las de 'Antes de restaurar' nunca se eliminan automáticamente. Se aplica al reiniciar Steam.</value>
+  </data>
+  <data name="Snapshots_KeepSaveFailed" xml:space="preserve">
+    <value>No se pudo guardar el ajuste: {0}</value>
+  </data>
+  <data name="Snapshots_LoadFailed" xml:space="preserve">
+    <value>No se pudieron cargar las instantáneas: {0}</value>
+  </data>
+  <data name="Snapshots_SteamNotFound" xml:space="preserve">
+    <value>No se encontró Steam. Configura primero la carpeta de Steam en Configuración.</value>
+  </data>
+  <data name="Snapshots_AppName" xml:space="preserve">
+    <value>App {0}</value>
+  </data>
+  <data name="Snapshots_AppIdLabel" xml:space="preserve">
+    <value>ID: {0}</value>
+  </data>
+  <data name="Snapshots_AccountLabel" xml:space="preserve">
+    <value>Cuenta {0}</value>
+  </data>
+  <data name="Snapshots_GamesOne" xml:space="preserve">
+    <value>1 juego</value>
+  </data>
+  <data name="Snapshots_GamesMany" xml:space="preserve">
+    <value>{0} juegos</value>
+  </data>
+  <data name="Snapshots_CountOne" xml:space="preserve">
+    <value>1 instantánea</value>
+  </data>
+  <data name="Snapshots_CountMany" xml:space="preserve">
+    <value>{0} instantáneas</value>
+  </data>
+  <data name="Snapshots_FilesOne" xml:space="preserve">
+    <value>1 archivo</value>
+  </data>
+  <data name="Snapshots_FilesMany" xml:space="preserve">
+    <value>{0} archivos</value>
+  </data>
+  <data name="Snapshots_NoneYet" xml:space="preserve">
+    <value>Aún sin instantáneas</value>
+  </data>
+  <data name="Snapshots_Latest" xml:space="preserve">
+    <value>última {0}</value>
+  </data>
+  <data name="Snapshots_OnDisk" xml:space="preserve">
+    <value>{0} en disco</value>
+  </data>
+  <data name="Snapshots_ChangeNumber" xml:space="preserve">
+    <value>Cambio n.º {0}</value>
+  </data>
+  <data name="Snapshots_FromMachine" xml:space="preserve">
+    <value>de {0}</value>
+  </data>
+  <data name="Snapshots_ShowFiles" xml:space="preserve">
+    <value>Mostrar archivos ({0})</value>
+  </data>
+  <data name="Snapshots_HideFiles" xml:space="preserve">
+    <value>Ocultar archivos ({0})</value>
+  </data>
+  <data name="Snapshots_KindAuto" xml:space="preserve">
+    <value>Automática</value>
+  </data>
+  <data name="Snapshots_KindCloud" xml:space="preserve">
+    <value>Otro dispositivo</value>
+  </data>
+  <data name="Snapshots_KindManual" xml:space="preserve">
+    <value>Manual</value>
+  </data>
+  <data name="Snapshots_KindPreRestore" xml:space="preserve">
+    <value>Antes de restaurar</value>
+  </data>
+  <data name="Snapshots_KindSnapshot" xml:space="preserve">
+    <value>Instantánea</value>
+  </data>
+  <data name="Snapshots_UnknownDate" xml:space="preserve">
+    <value>fecha desconocida</value>
+  </data>
+  <data name="Snapshots_Cancel" xml:space="preserve">
+    <value>Cancelar</value>
+  </data>
+  <data name="Snapshots_NowTitle" xml:space="preserve">
+    <value>Crear instantánea</value>
+  </data>
+  <data name="Snapshots_NowPrompt" xml:space="preserve">
+    <value>¿Crear una instantánea de la partida actual de '{0}'?</value>
+  </data>
+  <data name="Snapshots_NowNote" xml:space="preserve">
+    <value>Las instantáneas manuales nunca se eliminan automáticamente.</value>
+  </data>
+  <data name="Snapshots_NowLabelPlaceholder" xml:space="preserve">
+    <value>Etiqueta (opcional), p. ej. Antes del jefe final</value>
+  </data>
+  <data name="Snapshots_NowConfirm" xml:space="preserve">
+    <value>Crear instantánea</value>
+  </data>
+  <data name="Snapshots_Taking" xml:space="preserve">
+    <value>Creando instantánea...</value>
+  </data>
+  <data name="Snapshots_Taken" xml:space="preserve">
+    <value>Instantánea creada.</value>
+  </data>
+  <data name="Snapshots_Duplicate" xml:space="preserve">
+    <value>La partida actual es igual a la última instantánea, así que no hacía falta una nueva.</value>
+  </data>
+  <data name="Snapshots_DeleteTitle" xml:space="preserve">
+    <value>Eliminar instantánea</value>
+  </data>
+  <data name="Snapshots_DeletePrompt" xml:space="preserve">
+    <value>¿Eliminar esta instantánea de forma permanente?</value>
+  </data>
+  <data name="Snapshots_DeletePreRestoreWarning" xml:space="preserve">
+    <value>Esta es la partida de antes de una restauración. Sin ella no podrás deshacer esa restauración.</value>
+  </data>
+  <data name="Snapshots_DeleteCannotUndo" xml:space="preserve">
+    <value>Esto no se puede deshacer.</value>
+  </data>
+  <data name="Snapshots_DeleteButton" xml:space="preserve">
+    <value>Eliminar</value>
+  </data>
+  <data name="Snapshots_DeleteCountdown" xml:space="preserve">
+    <value>Eliminar ({0})</value>
+  </data>
+  <data name="Snapshots_Deleting" xml:space="preserve">
+    <value>Eliminando...</value>
+  </data>
+  <data name="Snapshots_Deleted" xml:space="preserve">
+    <value>Instantánea eliminada.</value>
+  </data>
+  <data name="Snapshots_RestoreTitle" xml:space="preserve">
+    <value>Restaurar instantánea</value>
+  </data>
+  <data name="Snapshots_Checking" xml:space="preserve">
+    <value>Comprobando qué cambia esta restauración...</value>
+  </data>
+  <data name="Snapshots_PreviewFailed" xml:space="preserve">
+    <value>No se pudo preparar la restauración: {0}</value>
+  </data>
+  <data name="Snapshots_SteamRunning" xml:space="preserve">
+    <value>Steam se está ejecutando. Cierra Steam por completo (Steam &gt; Salir) e inténtalo de nuevo.</value>
+  </data>
+  <data name="Snapshots_CheckAgain" xml:space="preserve">
+    <value>Comprobar de nuevo</value>
+  </data>
+  <data name="Snapshots_RestorePrompt" xml:space="preserve">
+    <value>¿Restaurar '{0}' a la partida del {1}?</value>
+  </data>
+  <data name="Snapshots_RestoreChanges" xml:space="preserve">
+    <value>{0}: {1} recuperados, {2} reemplazados y {3} eliminados respecto a la partida actual.</value>
+  </data>
+  <data name="Snapshots_RestoreUndoNote" xml:space="preserve">
+    <value>CloudRedirect guarda primero tus partidas locales y en la nube actuales como instantáneas 'Antes de restaurar', para que puedas deshacerlo.</value>
+  </data>
+  <data name="Snapshots_RestoreSteamNote" xml:space="preserve">
+    <value>Steam debe estar completamente cerrado. Después de restaurar, abre Steam e inicia el juego: Steam descargará la partida restaurada. Si Steam indica un conflicto de sincronización, elige la partida de la nube.</value>
+  </data>
+  <data name="Snapshots_RestoreLocalOnly" xml:space="preserve">
+    <value>Las partidas solo se restauran en este dispositivo.</value>
+  </data>
+  <data name="Snapshots_RestoreOtherDevices" xml:space="preserve">
+    <value>Cierra el juego en tus otros dispositivos; recibirán la partida restaurada la próxima vez que lo inicien.</value>
+  </data>
+  <data name="Snapshots_SessionElsewhere" xml:space="preserve">
+    <value>Puede que el juego siga abierto en otro dispositivo. Ciérralo allí antes de restaurar.</value>
+  </data>
+  <data name="Snapshots_RestoreButton" xml:space="preserve">
+    <value>Restaurar</value>
+  </data>
+  <data name="Snapshots_Restoring" xml:space="preserve">
+    <value>Restaurando... Mantén CloudRedirect abierto hasta que termine.</value>
+  </data>
+  <data name="Snapshots_RestoreDone" xml:space="preserve">
+    <value>Restauración completada.</value>
+  </data>
+  <data name="Snapshots_RestoreDoneNext" xml:space="preserve">
+    <value>Abre Steam e inicia el juego: Steam descargará la partida restaurada. Si Steam indica un conflicto de sincronización, elige la partida de la nube.</value>
+  </data>
+  <data name="Snapshots_RestoreUndoKept" xml:space="preserve">
+    <value>Tu partida anterior se guardó como instantánea 'Antes de restaurar', para que puedas deshacerlo.</value>
+  </data>
+  <data name="Snapshots_RestoreFailed" xml:space="preserve">
+    <value>La restauración falló: {0}</value>
+  </data>
+  <data name="Snapshots_RestoreFailedKept" xml:space="preserve">
+    <value>Tu partida actual se guardó como instantánea 'Antes de restaurar'.</value>
+  </data>
+  <data name="Snapshots_CloseGuardTitle" xml:space="preserve">
+    <value>Restauración en curso</value>
+  </data>
+  <data name="Snapshots_CloseGuardMessage" xml:space="preserve">
+    <value>Todavía hay una restauración en curso. Cerrar CloudRedirect ahora no la detendrá, pero no verás si funcionó. Espera a que termine.</value>
+  </data>
+  <data name="Snapshots_CloseAnyway" xml:space="preserve">
+    <value>Cerrar de todos modos</value>
+  </data>
+  <data name="Snapshots_KeepWaiting" xml:space="preserve">
+    <value>Seguir esperando</value>
+  </data>
+  <data name="Snapshots_InvalidSnapshot" xml:space="preserve">
+    <value>Instantánea no válida.</value>
+  </data>
+  <data name="Snapshots_CliMissing" xml:space="preserve">
+    <value>La CLI de CloudRedirect no está disponible en esta versión.</value>
+  </data>
+  <data name="Snapshots_CliLaunchFailed" xml:space="preserve">
+    <value>No se pudo iniciar la CLI de CloudRedirect: {0}</value>
+  </data>
+  <data name="Snapshots_TimedOut" xml:space="preserve">
+    <value>Se agotó el tiempo tras {0} segundos. Inténtalo de nuevo.</value>
+  </data>
+  <data name="Snapshots_Cancelled" xml:space="preserve">
+    <value>Cancelado.</value>
+  </data>
+  <data name="Snapshots_CommandFailed" xml:space="preserve">
+    <value>El comando de instantáneas falló (código de salida {0}).</value>
+  </data>
+  <data name="Snapshots_NotSupported" xml:space="preserve">
+    <value>Esta versión de CloudRedirect no admite instantáneas. Actualiza CloudRedirect.</value>
+  </data>
+  <data name="Snapshots_Unreadable" xml:space="preserve">
+    <value>La CLI de CloudRedirect devolvió una respuesta ilegible.</value>
   </data>
 </root>

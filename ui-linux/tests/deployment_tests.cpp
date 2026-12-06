@@ -1,5 +1,7 @@
 #include "deployment_store.h"
 #include "deployment_utils.h"
+#include "release_update.h"
+#include <QJsonDocument>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -34,6 +36,66 @@ static QByteArray elf(char marker, unsigned char elfClass = 2, unsigned char mac
     data[4] = elfClass; data[5] = 1; data[6] = 1;
     data[16] = type; data[18] = machine; data[20] = 1; data[52] = 64; data[64] = marker;
     return data;
+}
+
+static QJsonArray releases(const char *json)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(QByteArray(json));
+    require(doc.isArray(), "fixture is not a JSON array");
+    return doc.array();
+}
+
+static void releaseUpdateTests()
+{
+    using ReleaseUpdate::pickUpdate;
+    // Shape of the GitHub releases API: newest first, but don't rely on order.
+    const QJsonArray list = releases(R"([
+      {"tag_name":"v2.7.0-beta","prerelease":true,"draft":false,
+       "assets":[{"name":"cloudredirect-2.7.0.flatpak","browser_download_url":"https://github.com/Crapy/cloudredirect/releases/download/v2.7.0-beta/cloudredirect-2.7.0.flatpak"}]},
+      {"tag_name":"v2.6.10","draft":true,"prerelease":false,
+       "assets":[{"name":"cloudredirect-2.6.10.flatpak","browser_download_url":"https://github.com/Crapy/cloudredirect/releases/download/v2.6.10/cloudredirect-2.6.10.flatpak"}]},
+      {"tag_name":"v2.6.9","draft":false,"prerelease":false,
+       "assets":[{"name":"CloudRedirect.exe","browser_download_url":"https://github.com/Crapy/cloudredirect/releases/download/v2.6.9/CloudRedirect.exe"}]},
+      {"tag_name":"v2.6.8","draft":false,"prerelease":false,
+       "assets":[{"name":"cloudredirect-2.6.8.flatpak","browser_download_url":"https://github.com/Crapy/cloudredirect/releases/download/v2.6.8/cloudredirect-2.6.8.flatpak"},
+                 {"name":"cloudredirect-2.6.8.flatpak.sha256","browser_download_url":"https://github.com/Crapy/cloudredirect/releases/download/v2.6.8/cloudredirect-2.6.8.flatpak.sha256"}]},
+      {"tag_name":"v2.6.7","draft":false,"prerelease":false,
+       "assets":[{"name":"cloudredirect-2.6.7.flatpak","browser_download_url":"https://github.com/Crapy/cloudredirect/releases/download/v2.6.7/cloudredirect-2.6.7.flatpak"}]}
+    ])");
+
+    // Draft, prerelease and bundle-less releases are skipped; the newest real one wins.
+    auto r = pickUpdate(list, "2.6.7+abc1234");
+    require(r.valid() && r.version == "2.6.8", "2.6.8 bundle not picked over 2.6.7");
+    require(r.bundleName == "cloudredirect-2.6.8.flatpak", "wrong bundle name");
+    require(r.sha256Url.endsWith("cloudredirect-2.6.8.flatpak.sha256"), "checksum asset not found");
+    // Same or newer than every release: nothing to do.
+    require(!pickUpdate(list, "2.6.8").valid(), "same version offered as an update");
+    require(!pickUpdate(list, "2.7.1").valid(), "older release offered as an update");
+    require(!pickUpdate(list, "garbage").valid(), "unparseable current version accepted");
+    // A release without a checksum is still usable.
+    r = pickUpdate(list, "2.6.6");
+    require(r.version == "2.6.8", "newest release not preferred");
+    r = pickUpdate(releases(R"([{"tag_name":"2.6.8","assets":[
+        {"name":"cloudredirect-2.6.8.flatpak","browser_download_url":"https://github.com/Crapy/cloudredirect/releases/download/2.6.8/x.flatpak"}]}])"), "2.6.7");
+    require(r.valid() && r.sha256Url.isEmpty(), "tag without v or missing checksum rejected");
+    // The unversioned bundle name is accepted and saved under the versioned one.
+    r = pickUpdate(releases(R"([{"tag_name":"v2.6.8","assets":[
+        {"name":"cloudredirect.flatpak","browser_download_url":"https://github.com/Crapy/cloudredirect/releases/download/v2.6.8/cloudredirect.flatpak"}]}])"), "2.6.7");
+    require(r.valid() && r.bundleName == "cloudredirect-2.6.8.flatpak", "plain bundle name rejected");
+    // Downloads only from GitHub over HTTPS.
+    require(!pickUpdate(releases(R"([{"tag_name":"v2.6.8","assets":[
+        {"name":"cloudredirect-2.6.8.flatpak","browser_download_url":"http://github.com/x.flatpak"}]}])"), "2.6.7").valid(),
+            "plain-HTTP download accepted");
+    require(!pickUpdate(releases(R"([{"tag_name":"v2.6.8","assets":[
+        {"name":"cloudredirect-2.6.8.flatpak","browser_download_url":"https://example.com/x.flatpak"}]}])"), "2.6.7").valid(),
+            "non-GitHub download accepted");
+
+    const QByteArray hex = "3f786850e387550fdab836ed7e6dc881de23001b3f786850e387550fdab836ed";
+    require(ReleaseUpdate::parseSha256(hex) == QString::fromLatin1(hex), "bare hash rejected");
+    require(ReleaseUpdate::parseSha256(hex.toUpper() + "  cloudredirect-2.6.8.flatpak\n") == QString::fromLatin1(hex),
+            "sha256sum line rejected");
+    require(ReleaseUpdate::parseSha256("abc").isEmpty(), "short hash accepted");
+    require(ReleaseUpdate::parseSha256(QByteArray(64, 'g')).isEmpty(), "non-hex hash accepted");
 }
 
 int main(int argc, char **argv)
@@ -71,5 +133,6 @@ int main(int argc, char **argv)
     write(activeRelease + "/cloud_redirect_cli", "corrupt");
     require(!installNativePair(so, cli, data, error), "corrupt existing release accepted");
     require(QFileInfo(data + "/current").symLinkTarget() == activeRelease, "validation failure switched releases");
-    std::puts("Deployment and version tests passed.");
+    releaseUpdateTests();
+    std::puts("Deployment, version and update tests passed.");
 }

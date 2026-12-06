@@ -16,9 +16,30 @@ public partial class MainWindow : FluentWindow
     private Services.AppUpdater.CheckResult? _pendingUpdate;
     public bool AppUpdateAvailable { get; private set; }
 
+    private bool _allowCloseDuringRestore;
+
     public MainWindow()
     {
         InitializeComponent();
+
+        // A restore runs in the CLI. Closing the app doesn't stop it, but the
+        // user would never see whether it worked, so ask first.
+        Closing += (_, e) =>
+        {
+            if (!Pages.SnapshotsPage.RestoreRunning || _allowCloseDuringRestore) return;
+            e.Cancel = true;
+            Dispatcher.InvokeAsync(async () =>
+            {
+                bool closeAnyway = await Services.Dialog.ChoiceAsync(
+                    CloudRedirect.Resources.S.Get("Snapshots_CloseGuardTitle"),
+                    CloudRedirect.Resources.S.Get("Snapshots_CloseGuardMessage"),
+                    CloudRedirect.Resources.S.Get("Snapshots_CloseAnyway"),
+                    CloudRedirect.Resources.S.Get("Snapshots_KeepWaiting"));
+                if (!closeAnyway) return;
+                _allowCloseDuringRestore = true;
+                Close();
+            });
+        };
 
         Loaded += async (_, _) =>
         {
@@ -74,6 +95,7 @@ public partial class MainWindow : FluentWindow
         var vis = configured ? Visibility.Visible : Visibility.Collapsed;
         NavCloudProvider.Visibility = vis;
         NavApps.Visibility = vis;
+        NavSnapshots.Visibility = vis;
         NavCleanup.Visibility = vis;
         NavCloud760.Visibility = vis;
 

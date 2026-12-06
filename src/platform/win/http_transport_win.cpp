@@ -53,11 +53,20 @@ public:
 
     // Scale send/receive timeouts with body size so multi-MB PUTs survive a slow link
     // without making small requests wait on the 10s session default.
-    static void TuneTimeoutsForBody(HINTERNET hReq, size_t bodyBytes) {
-        if (bodyBytes <= 256 * 1024) return; // small requests keep the fast default
-        int sendMs = 60000;    // allow a multi-MB body to finish uploading
-        int receiveMs = 30000; // allow Drive to commit and reply
-        WinHttpSetTimeouts(hReq, 5000, 5000, sendMs, receiveMs);
+    void TuneTimeoutsForBody(HINTERNET hReq, size_t bodyBytes) const {
+        int sendMs = 10000, receiveMs = 10000;   // the session default
+        bool tuned = false;
+        if (bodyBytes > 256 * 1024) {
+            sendMs = 60000;    // allow a multi-MB body to finish uploading
+            receiveMs = 30000; // allow Drive to commit and reply
+            tuned = true;
+        }
+        // A provider that answers uploads slowly (pCloud) asks for a longer wait.
+        if (bodyBytes > 0 && (int)m_opts.uploadReplyTimeoutMs > receiveMs) {
+            receiveMs = (int)m_opts.uploadReplyTimeoutMs;
+            tuned = true;
+        }
+        if (tuned) WinHttpSetTimeouts(hReq, 5000, 5000, sendMs, receiveMs);
     }
 
     void Shutdown() override {

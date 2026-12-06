@@ -13,7 +13,7 @@ using namespace Qt::StringLiterals;
 #define CR_VERSION "2.0.5"
 #endif
 #ifndef CR_APP_ID
-#define CR_APP_ID "org.cloudredirect.CloudRedirect.Private"
+#define CR_APP_ID "org.cloudredirect.CloudRedirect"
 #endif
 
 int main(int argc, char *argv[])

@@ -30,11 +30,7 @@ ApplicationWindow {
         if (deployer && (!deployer.alreadyDeployed || deployer.updateAvailable)) {
             tabBar.currentIndex = root.setupTabIndex
         }
-        if (backend && backend.shouldOfferAutoUpdates()) {
-            autoUpdateDialog.open()
-        } else if (backend) {
-            backend.checkForFlatpakUpdate()
-        }
+        if (backend) backend.checkForFlatpakUpdate()
     }
 
     Connections {
@@ -43,8 +39,12 @@ ApplicationWindow {
             updateAvailableDialog.open()
         }
         function onFlatpakUpdateCompleted(success) {
+            updatingDialog.close()
             if (success) {
                 restartDialog.open()
+            } else {
+                updateFailedDialog.message = backend ? backend.lastUpdateError() : ""
+                updateFailedDialog.open()
             }
         }
     }
@@ -62,7 +62,9 @@ ApplicationWindow {
             spacing: 10
 
             Label {
-                text: "A new version of CloudRedirect is available."
+                text: (backend && backend.availableUpdateVersion() !== "")
+                      ? "CloudRedirect " + backend.availableUpdateVersion() + " is available."
+                      : "A new version of CloudRedirect is available."
                 font.bold: true
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
@@ -90,10 +92,61 @@ ApplicationWindow {
                     text: "Update Now"
                     highlighted: true
                     onClicked: {
-                        if (backend) backend.applyFlatpakUpdate()
                         updateAvailableDialog.close()
+                        if (backend) {
+                            updatingDialog.open()
+                            backend.applyFlatpakUpdate()
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    Dialog {
+        id: updatingDialog
+        title: "Updating CloudRedirect"
+        modal: true
+        closePolicy: Popup.NoAutoClose
+        standardButtons: Dialog.NoButton
+        anchors.centerIn: parent
+        width: Math.min(parent.width - 80, 440)
+
+        RowLayout {
+            anchors.fill: parent
+            spacing: 10
+            BusyIndicator { running: updatingDialog.visible; implicitWidth: 32; implicitHeight: 32 }
+            Label {
+                text: "Downloading and installing the update..."
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+        }
+    }
+
+    Dialog {
+        id: updateFailedDialog
+        title: "Update Failed"
+        modal: true
+        standardButtons: Dialog.Ok
+        anchors.centerIn: parent
+        width: Math.min(parent.width - 80, 440)
+        property string message: ""
+
+        ColumnLayout {
+            anchors.fill: parent
+            Label {
+                text: "CloudRedirect could not be updated."
+                font.bold: true
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            Label {
+                text: updateFailedDialog.message
+                visible: text !== ""
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+                opacity: 0.7
             }
         }
     }
@@ -113,58 +166,6 @@ ApplicationWindow {
                 text: "CloudRedirect has been updated. Please restart the application to use the new version."
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
-            }
-        }
-    }
-
-    Dialog {
-        id: autoUpdateDialog
-        title: "Enable Automatic Updates"
-        modal: true
-        standardButtons: Dialog.NoButton
-        anchors.centerIn: parent
-        width: Math.min(parent.width - 80, 440)
-
-        ColumnLayout {
-            anchors.fill: parent
-            spacing: 10
-
-            Label {
-                text: "Would you like to receive automatic updates?"
-                font.bold: true
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-            }
-
-            Label {
-                text: "CloudRedirect can add its update repository so new versions are installed automatically via Flatpak. You can remove it later from Settings."
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-                opacity: 0.7
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.topMargin: 4
-
-                Item { Layout.fillWidth: true }
-
-                Button {
-                    text: "Not Now"
-                    onClicked: {
-                        if (backend) backend.dismissAutoUpdatePrompt()
-                        autoUpdateDialog.close()
-                    }
-                }
-
-                Button {
-                    text: "Enable Updates"
-                    highlighted: true
-                    onClicked: {
-                        if (backend) backend.enableAutoUpdates()
-                        autoUpdateDialog.close()
-                    }
-                }
             }
         }
     }

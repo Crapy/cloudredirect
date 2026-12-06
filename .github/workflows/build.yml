@@ -1,0 +1,199 @@
+name: Build
+
+# Every push to master (and every pull request) builds and tests the Windows
+# DLL/app and the Linux library, then packages the Linux library into the
+# flatpak. On master, when the version in Version.props has no release yet, the
+# workflow publishes release v<version> with the assets both auto-updaters
+# expect; later pushes with the same version only build. Bump Version.props to
+# release again. Can also be started from the Actions tab.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read version
+        id: ver
+        run: |
+          v=$(sed -n 's:.*<ReleaseVersion>\(.*\)</ReleaseVersion>.*:\1:p' Version.props | head -1)
+          if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ReleaseVersion '$v' is not X.Y.Z" >&2
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Version $v"
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build
+        shell: pwsh
+        run: |
+          # No -G: use whichever Visual Studio the runner image ships.
+          cmake -B build -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Test
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Collect assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build/Release/cloud_redirect.dll dist/
+          Copy-Item ui/bin/publish/CloudRedirect.exe dist/
+          # Hash-only .sha256 files: the format the DLL and app updaters read.
+          foreach ($f in 'cloud_redirect.dll', 'CloudRedirect.exe') {
+            $hash = (Get-FileHash "dist/$f" -Algorithm SHA256).Hash.ToLower()
+            [IO.File]::WriteAllText("dist/$f.sha256", $hash)
+          }
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-latest
+    # The Steam Runtime "sniper" SDK the library is built and verified against
+    # (glibc 2.31 ceiling, gcc 14), pinned by digest.
+    container:
+      image: registry.gitlab.steamos.cloud/steamrt/sniper/sdk@sha256:bb30053d3cd19d35c76ae69b2790dbaa1430448006f8240cb6d7e723f2d1940e
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache pinned dependencies
+        uses: actions/cache@v4
+        with:
+          path: deps
+          key: linux64-deps-${{ hashFiles('scripts/build-linux64-container.sh') }}
+
+      - name: Build, test and package
+        env:
+          CR_BUILD_JOBS: 4
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          bash scripts/build-linux64-container.sh "-DCR_GIT_SHA=${GITHUB_SHA::7}"
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p out/licenses
+          cp build-linux64/cloud_redirect.so build-linux64/cloud_redirect_cli out/
+          cp -a deps/install64/licenses/. out/licenses/
+          cp dist/cloudredirect-linux-x86_64.tar.gz out/
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: out/
+          if-no-files-found: error
+
+  flatpak:
+    needs: [version, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: linux
+
+      - name: Place the Linux library where the manifest reads it
+        run: |
+          cp linux/cloud_redirect.so linux/cloud_redirect_cli flatpak/
+          chmod 755 flatpak/cloud_redirect.so flatpak/cloud_redirect_cli
+          mkdir -p deps/install64/licenses
+          cp -a linux/licenses/. deps/install64/licenses/
+
+      - name: Install flatpak-builder and the KDE runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          # Ubuntu 24.04 blocks the unprivileged user namespaces bubblewrap uses.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          runtime=$(sed -n "s/^runtime-version:[[:space:]]*['\"]\?\([^'\"]*\)['\"]\?/\1/p" \
+            flatpak/org.cloudredirect.CloudRedirect.yml | head -1)
+          flatpak install --user -y --noninteractive flathub \
+            "org.kde.Platform//$runtime" "org.kde.Sdk//$runtime"
+
+      - name: Build the bundle
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd flatpak
+          flatpak-builder --user --arch=x86_64 --disable-rofiles-fuse --force-clean \
+            --repo="$GITHUB_WORKSPACE/repo" build-dir org.cloudredirect.CloudRedirect.yml
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cd "$GITHUB_WORKSPACE/out"
+          # cloudredirect-X.Y.Z.flatpak + hash-only .sha256: what the Linux app's updater reads.
+          flatpak build-bundle "$GITHUB_WORKSPACE/repo" "cloudredirect-$VERSION.flatpak" \
+            org.cloudredirect.CloudRedirect
+          sha256sum "cloudredirect-$VERSION.flatpak" | cut -d' ' -f1 \
+            | tr -d '\n' > "cloudredirect-$VERSION.flatpak.sha256"
+          ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak
+          path: out/
+          if-no-files-found: error
+
+  release:
+    needs: [version, windows, linux, flatpak]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+
+      - name: Publish the release if this version has none
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.version.outputs.version }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; bump Version.props to publish a new one."
+            exit 0
+          fi
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "CloudRedirect $TAG" \
+            --generate-notes \
+            assets/windows/cloud_redirect.dll assets/windows/cloud_redirect.dll.sha256 \
+            assets/windows/CloudRedirect.exe assets/windows/CloudRedirect.exe.sha256 \
+            assets/flatpak/cloudredirect-*.flatpak assets/flatpak/cloudredirect-*.flatpak.sha256 \
+            assets/linux/cloudredirect-linux-x86_64.tar.gz

@@ -4,6 +4,7 @@
 #include "local_disk_provider.h"
 #include "google_drive_provider.h"
 #include "onedrive_provider.h"
+#include "pcloud_provider.h"
 #include "s3_provider.h"
 #include "r2_provider.h"
 #include "cloud_metadata_paths.h"
@@ -1266,6 +1267,44 @@ static void InvalidateBlobIndex(uint32_t accountId, uint32_t appId) {
     g_blobIndex.erase(key);
 }
 
+void RecordBlobsOfPublishedState(uint32_t accountId, uint32_t appId,
+                                 const std::vector<std::vector<uint8_t>>& shas) {
+    std::vector<std::string> hexes;
+    hexes.reserve(shas.size());
+    for (const auto& sha : shas)
+        if (!sha.empty()) hexes.push_back(ShaToHex(sha));
+    RecordDurableBlobShas(accountId, appId, hexes);
+}
+
+static std::mutex g_promisedMtx;
+static std::unordered_map<std::string, std::pair<std::string, int64_t>> g_promised;  // key -> sha, when
+
+static std::string PromisedKey(uint32_t accountId, uint32_t appId, const std::string& filename) {
+    return std::to_string(accountId) + "/" + std::to_string(appId) + "/" + filename;
+}
+
+void RememberPromisedSha(uint32_t accountId, uint32_t appId, const std::string& filename,
+                         const std::vector<uint8_t>& sha) {
+    if (sha.empty()) return;
+    const int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lock(g_promisedMtx);
+    g_promised[PromisedKey(accountId, appId, filename)] = {ShaToHex(sha), now};
+}
+
+std::string PromisedShaHex(uint32_t accountId, uint32_t appId, const std::string& filename) {
+    const int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lock(g_promisedMtx);
+    auto it = g_promised.find(PromisedKey(accountId, appId, filename));
+    if (it == g_promised.end()) return {};
+    if (now - it->second.second > 15 * 60) {   // Steam fetches right after; stale otherwise
+        g_promised.erase(it);
+        return {};
+    }
+    return it->second.first;
+}
+
 std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                                    const std::string& filename,
                                    bool* found,
@@ -1276,7 +1315,10 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
     if (localPath.empty()) return {}; // path traversal blocked
 
     InflightSyncScope guard;
-    const bool cloudActive = guard && g_provider;
+    // Once Steam is exiting, serve only the local cache: a download Steam asked
+    // for before exiting isn't worth a provider round trip per file, which kept
+    // the exit waiting while the provider was rate limited.
+    const bool cloudActive = guard && g_provider && !CloudProviderStop::Requested();
 
     // Account-scope: filename-addressed.
     if (cloudActive && appId == CloudIntercept::kAccountScopeAppId) {
@@ -1308,11 +1350,16 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
         // the local manifest is a cache and goes stale before a download. Priority:
         // cloud state -> local manifest (offline) -> caller's expectedShaHex.
         std::string shaHex;
-        auto cloud = FetchCloudStateForServe(accountId, appId);
-        if (cloud.status == StateFetchStatus::Ok) {
-            auto cit = cloud.state.files.find(filename);
-            if (cit != cloud.state.files.end() && !cit->second.sha.empty())
-                shaHex = ShaToHex(cit->second.sha);
+        if (!expectedShaHex.empty()) {
+            // The caller knows the version Steam was promised: serve that one.
+            shaHex = expectedShaHex;
+        } else {
+            auto cloud = FetchCloudStateForServe(accountId, appId, kDownloadStateMaxAgeMs);
+            if (cloud.status == StateFetchStatus::Ok) {
+                auto cit = cloud.state.files.find(filename);
+                if (cit != cloud.state.files.end() && !cit->second.sha.empty())
+                    shaHex = ShaToHex(cit->second.sha);
+            }
         }
         if (shaHex.empty()) {
             // Cloud state unavailable -> fall back to the local manifest cache.
@@ -1329,13 +1376,15 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             LOG("[CloudStorage] RetrieveBlob: using caller expectedShaHex for %s", filename.c_str());
         }
 
-        // Cache-first: caller supplied cloud-authoritative SHA (from FetchCloudState).
-        // If local blob matches, skip network entirely.
-        if (!expectedShaHex.empty() && expectedShaHex == shaHex) {
+        // Cache-first: the SHA is known (cloud state, else the caller's or the local
+        // manifest's). A cached blob with that SHA holds the same bytes the provider
+        // would send, so serve it and skip the network: under a tight request
+        // quota a provider download costs a folder walk plus a lookup per file.
+        if (!shaHex.empty()) {
             std::vector<uint8_t> cached;
             if (TryReadCachedBlob(localPath, filename, cached) &&
-                ShaToHex(FileUtil::SHA1(cached.data(), cached.size())) == expectedShaHex) {
-                LOG("[CloudStorage] RetrieveBlob: cache hit (cloud SHA match): %s (%zu bytes)",
+                ShaToHex(FileUtil::SHA1(cached.data(), cached.size())) == shaHex) {
+                LOG("[CloudStorage] RetrieveBlob: cache hit (SHA match, no download): %s (%zu bytes)",
                     filename.c_str(), cached.size());
                 if (found) *found = true;
                 return cached;
@@ -1346,9 +1395,45 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             std::vector<uint8_t> data;
             std::string canonicalPath = CloudBlobPathByNameAndSHA(accountId, appId, filename, shaHex);
 
-            // Fast path: use blob index to resolve actual path in one call.
-            std::string resolved = ResolveBlobCloudPath(accountId, appId, filename);
-            if (!resolved.empty() && g_provider->Download(resolved, data)) {
+            // While the provider is paused for its rate limit, each further attempt
+            // would wait out the pause and likely be rejected: stop trying and
+            // fall back to the cache below.
+            auto providerPaused = [] {
+                return CloudProviderStop::Requested() || g_provider->PacingDelayMs(1) > 0;
+            };
+
+            // 1. Canonical: blobs/{filename}/{sha}, where current builds store it.
+            //    Tried before the per-app index: building the index lists the
+            //    app's whole blob tree (a request per folder), which under a
+            //    tight request quota costs more than the downloads it saves.
+            if (g_provider->Download(canonicalPath, data)) {
+                // SHA verification: provider should serve content matching
+                // the SHA-addressed path. Mismatch indicates provider corruption or bug.
+                std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
+                if (actualSha != shaHex) {
+                    LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on canonical path %s: expected=%s actual=%s, rejecting",
+                        canonicalPath.c_str(), shaHex.c_str(), actualSha.c_str());
+                    data.clear();
+                } else {
+                    LOG("[CloudStorage] RetrieveBlob: fetched from cloud (CAS %s): %s (%zu bytes)",
+                        shaHex.c_str(), filename.c_str(), data.size());
+                    const uint8_t* writeData = data.empty() ? nullptr : data.data();
+                    if (!LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
+                                                        writeData, data.size())) {
+                        LOG("[CloudStorage] RetrieveBlob: WARNING - failed to cache %s locally, serving from cloud only",
+                            filename.c_str());
+                    }
+                    if (found) *found = true;
+                    return data;
+                }
+            }
+
+            // Older layouts: the per-app blob index maps the filename to wherever
+            // the blob actually is (one listing of the app's blob tree).
+            std::string resolved = providerPaused() ? std::string()
+                                                    : ResolveBlobCloudPath(accountId, appId, filename);
+            if (!resolved.empty() && resolved != canonicalPath &&
+                !providerPaused() && g_provider->Download(resolved, data)) {
                 // Verify content SHA matches the manifest-expected hash.
                 std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
                 if (actualSha != shaHex) {
@@ -1385,32 +1470,9 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
 
             // Fallback: index miss or download failed -- try each path variant.
 
-            // 1. Canonical: blobs/{filename}/{sha}
-            if (g_provider->Download(canonicalPath, data)) {
-                // SHA verification: provider should serve content matching
-                // the SHA-addressed path. Mismatch indicates provider corruption or bug.
-                std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
-                if (actualSha != shaHex) {
-                    LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on canonical path %s: expected=%s actual=%s, rejecting",
-                        canonicalPath.c_str(), shaHex.c_str(), actualSha.c_str());
-                    data.clear();
-                } else {
-                    LOG("[CloudStorage] RetrieveBlob: fetched from cloud (CAS %s): %s (%zu bytes)",
-                        shaHex.c_str(), filename.c_str(), data.size());
-                    const uint8_t* writeData = data.empty() ? nullptr : data.data();
-                    if (!LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
-                                                        writeData, data.size())) {
-                        LOG("[CloudStorage] RetrieveBlob: WARNING - failed to cache %s locally, serving from cloud only",
-                            filename.c_str());
-                    }
-                    if (found) *found = true;
-                    return data;
-                }
-            }
-
             // 2. Legacy CAS layout: blobs/{sha} (from previous SHA-only CAS).
             std::string legacyShaPath = CloudBlobPathBySHA(accountId, appId, shaHex);
-            if (g_provider->Download(legacyShaPath, data)) {
+            if (!providerPaused() && g_provider->Download(legacyShaPath, data)) {
                 std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
                 if (actualSha != shaHex) {
                     LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on legacy CAS path %s: expected=%s actual=%s, rejecting",
@@ -1446,7 +1508,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
 
             // 3. Pre-CAS legacy: blobs/{filename}
             std::string legacyPath = CloudBlobPath(accountId, appId, filename);
-            if (g_provider->Download(legacyPath, data)) {
+            if (!providerPaused() && g_provider->Download(legacyPath, data)) {
                 std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
                 if (actualSha != shaHex) {
                     LOG("[CloudStorage] RetrieveBlob: SHA MISMATCH on legacy path %s: expected=%s actual=%s, rejecting",
@@ -1483,8 +1545,9 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             // 4. Content-hash fallback: bytes for this SHA may live under a different
             //    filename's CAS dir (see shaToPath). Serve any path holding the SHA --
             //    byte-identical by definition.
-            std::string shaPath = ResolveBlobCloudPathBySHA(accountId, appId, shaHex);
-            if (!shaPath.empty() && shaPath != canonicalPath &&
+            std::string shaPath = providerPaused() ? std::string()
+                                                   : ResolveBlobCloudPathBySHA(accountId, appId, shaHex);
+            if (!shaPath.empty() && shaPath != canonicalPath && !providerPaused() &&
                 g_provider->Download(shaPath, data)) {
                 std::string actualSha = ShaToHex(FileUtil::SHA1(data.data(), data.size()));
                 if (actualSha != shaHex) {
@@ -1541,7 +1604,8 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                     // not on transient errors where the blob still exists.
                     std::string casPath =
                         CloudBlobPathByNameAndSHA(accountId, appId, filename, shaHex);
-                    if (g_provider->CheckExists(casPath) ==
+                    if (g_provider->PacingDelayMs(1) == 0 &&
+                        g_provider->CheckExists(casPath) ==
                             ICloudProvider::ExistsStatus::Missing) {
                         LOG("[CloudStorage] RetrieveBlob: cloud blob missing, healing from cache "
                             "(re-upload) and serving: %s (%zu bytes)", filename.c_str(), cached.size());
@@ -1747,6 +1811,42 @@ bool VerifyAndHealManifestForPublish(uint32_t accountId, uint32_t appId,
                 "this session; skipping blob listing",
                 appId, state.files.size());
             return true;
+        }
+    }
+
+    // Only a few unconfirmed (typically the files this batch changed): look each
+    // up at its canonical path instead of listing the app's whole blob tree, a
+    // search per folder under a tight request quota. Anything not found there
+    // (older layouts, needs healing) falls through to the full check below.
+    {
+        std::vector<std::pair<std::string, std::string>> unconfirmed;   // filename, sha
+        bool fewEnough = true;
+        for (const auto& [filename, fe] : state.files) {
+            if (durableWithoutListing(fe)) continue;
+            if (fe.sha.empty() || unconfirmed.size() >= 5) { fewEnough = false; break; }
+            unconfirmed.emplace_back(filename, ShaToHex(fe.sha));
+        }
+        if (fewEnough) {
+            std::vector<std::string> confirmedNow;
+            bool allFound = true;
+            for (const auto& [filename, shaHex] : unconfirmed) {
+                const auto st = g_provider->CheckExists(
+                    CloudBlobPathByNameAndSHA(accountId, appId, filename, shaHex));
+                if (st == ICloudProvider::ExistsStatus::Error) {
+                    LOG("[CloudStorage] VerifyManifest app %u: blob check failed for %s; "
+                        "not publishing yet", appId, filename.c_str());
+                    return false;
+                }
+                if (st != ICloudProvider::ExistsStatus::Exists) { allFound = false; break; }
+                confirmedNow.push_back(shaHex);
+            }
+            if (allFound) {
+                RecordDurableBlobShas(accountId, appId, confirmedNow);
+                LOG("[CloudStorage] VerifyManifest app %u: %zu file(s) already in the cloud "
+                    "state, %zu new file(s) found on the provider; skipping blob listing",
+                    appId, state.files.size() - confirmedNow.size(), confirmedNow.size());
+                return true;
+            }
         }
     }
 
@@ -3259,6 +3359,9 @@ std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name) {
     if (lower == "onedrive") {
         return wireAuthCallback(std::make_unique<OneDriveProvider>());
     }
+    if (lower == "pcloud") {
+        return wireAuthCallback(std::make_unique<PCloudProvider>());
+    }
     LOG("[CloudStorage] CreateCloudProvider: unknown provider '%s'", name.c_str());
     return nullptr;
 }
@@ -3293,6 +3396,7 @@ std::string ResolveProviderTokenPath(const std::string& configDir,
 #ifdef _WIN32
     if (provider == "gdrive")   return configDir + "google_tokens.json";
     if (provider == "onedrive") return configDir + "onedrive_tokens.json";
+    if (provider == "pcloud")   return configDir + "pcloud_tokens.json";
 #endif
     return configDir + "tokens_" + provider + ".json";
 }

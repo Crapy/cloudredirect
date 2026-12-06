@@ -97,21 +97,14 @@ public partial class CloudProviderPage : Page
         if (snap.Config == null)
         {
             AuthStatus.Text = S.Get("CloudProvider_NoConfigFound");
-            ProviderCombo.SelectedIndex = 2; // Folder / Mapped Drive (default local path)
+            SelectProvider("folder"); // Folder / Mapped Drive (default local path)
             if (!string.IsNullOrEmpty(snap.DefaultLocalPath))
                 TokenPathBox.Text = snap.DefaultLocalPath;
             UpdateProviderUI();
             return;
         }
 
-        for (int i = 0; i < ProviderCombo.Items.Count; i++)
-        {
-            if (ProviderCombo.Items[i] is ComboBoxItem item && item.Tag as string == snap.Config.Provider)
-            {
-                ProviderCombo.SelectedIndex = i;
-                break;
-            }
-        }
+        SelectProvider(snap.Config.Provider);
 
         if (!string.IsNullOrEmpty(snap.PathTextOverride))
             TokenPathBox.Text = snap.PathTextOverride;
@@ -126,6 +119,18 @@ public partial class CloudProviderPage : Page
         // re-enters CheckTokenStatus synchronously on Loaded. Only reach
         // the slow path on later user gestures (Provider change, Browse).
         UpdateAuthStatus(snap.TokenStatus);
+    }
+
+    private void SelectProvider(string tag)
+    {
+        for (int i = 0; i < ProviderCombo.Items.Count; i++)
+        {
+            if (ProviderCombo.Items[i] is ComboBoxItem item && item.Tag as string == tag)
+            {
+                ProviderCombo.SelectedIndex = i;
+                return;
+            }
+        }
     }
 
     /// <summary>
@@ -160,6 +165,12 @@ public partial class CloudProviderPage : Page
                 TokenPathBox.Text = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                     "CloudRedirect", "onedrive_tokens.json");
+            }
+            else if (tag == "pcloud")
+            {
+                TokenPathBox.Text = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "CloudRedirect", "pcloud_tokens.json");
             }
             else if (tag == "r2")
             {
@@ -200,7 +211,7 @@ public partial class CloudProviderPage : Page
         if (ProviderCombo.SelectedItem is not ComboBoxItem item) return;
 
         var tag = item.Tag as string;
-        bool needsOAuth = tag is "gdrive" or "onedrive";
+        bool needsOAuth = tag is "gdrive" or "onedrive" or "pcloud";
         bool isR2 = tag == "r2";
         bool isS3 = tag == "s3";
         bool isFolder = tag == "folder";

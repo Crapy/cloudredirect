@@ -1,13 +1,13 @@
 #!/bin/bash
 # Build script for CloudRedirect Flatpak. LOCAL TEST INSTALL ONLY.
-# Private builds consume local Linux x86-64 binaries and never add a public update remote.
+# Builds from local Linux x86-64 binaries; the app updates from this project's GitHub releases.
 
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
-MANIFEST="$SCRIPT_DIR/org.cloudredirect.CloudRedirect.Private.yml"
+MANIFEST="$SCRIPT_DIR/org.cloudredirect.CloudRedirect.yml"
 
 echo "=== CloudRedirect Flatpak Build ==="
 
@@ -83,13 +83,14 @@ $FLATPAK_BUILDER \
     --install \
     --force-clean \
     build-dir \
-    org.cloudredirect.CloudRedirect.Private.yml
+    org.cloudredirect.CloudRedirect.yml
 
 echo ""
 echo "=== Build Complete ==="
 echo ""
 echo "Run with:"
-echo "  flatpak run org.cloudredirect.CloudRedirect.Private"
+echo "  flatpak run org.cloudredirect.CloudRedirect"
 echo ""
 echo "To create a distributable bundle:"
-echo "  flatpak build-bundle ~/.local/share/flatpak/repo cloudredirect-private.flatpak org.cloudredirect.CloudRedirect.Private"
+echo "  flatpak build-bundle ~/.local/share/flatpak/repo cloudredirect-<version>.flatpak org.cloudredirect.CloudRedirect"
+echo "  (name it with the version and attach a .sha256 so the app can update from the release; see README)"

@@ -1,4 +1,5 @@
 #include "app_state.h"
+#include "cloud_provider.h"
 #include "cloud_storage.h"
 #include "cloud_metadata_paths.h"
 #include "coop_yield.h"
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <ctime>
 #include <future>
+#include <optional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -27,10 +29,6 @@ static ICloudProvider* g_stateProvider = nullptr;
 // Serve-path cloud-state cache: backs FetchCloudStateForServe only.
 // FetchCloudState never reads it; it only refreshes it on each live fetch.
 namespace {
-
-// Staleness ceiling. Covers a download burst (serve runs right after the
-// GetChangelist that warmed the cache) while bounding cross-machine staleness.
-constexpr int64_t kServeCacheMaxAgeMs = 3000;
 
 struct ServeCacheEntry {
     uint64_t cn = 0;
@@ -82,7 +80,28 @@ void SetPendingPublish(uint32_t accountId, uint32_t appId,
     g_pendingPublish[ServeCacheKey(accountId, appId)] = std::move(entry);
 }
 
-void WaitForPendingPublish(uint32_t accountId, uint32_t appId) {
+bool PeekLastKnownCloudState(uint32_t accountId, uint32_t appId, CloudAppState* out,
+                             int64_t* ageMs) {
+    std::lock_guard<std::mutex> lk(g_serveCacheMtx);
+    auto it = g_serveCache.find(ServeCacheKey(accountId, appId));
+    if (it == g_serveCache.end() || it->second.result.status != StateFetchStatus::Ok)
+        return false;
+    if (out) *out = it->second.result.state;
+    if (ageMs) *ageMs = NowMs() - it->second.fetchedAtMs;
+    return true;
+}
+
+bool IsPublishPending(uint32_t accountId, uint32_t appId) {
+    std::lock_guard<std::mutex> lk(g_pendingPublishMtx);
+    auto it = g_pendingPublish.find(ServeCacheKey(accountId, appId));
+    return it != g_pendingPublish.end() && it->second.fut.valid() &&
+           it->second.fut.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+}
+
+static std::atomic<StateLoadedHook> g_stateLoadedHook{nullptr};
+void SetStateLoadedHook(StateLoadedHook hook) { g_stateLoadedHook.store(hook); }
+
+bool WaitForPendingPublish(uint32_t accountId, uint32_t appId) {
     const uint64_t key = ServeCacheKey(accountId, appId);
     // Wait on the exact barrier we observed; a newer CompleteBatch may have replaced it.
     while (true) {
@@ -91,7 +110,7 @@ void WaitForPendingPublish(uint32_t accountId, uint32_t appId) {
         {
             std::lock_guard<std::mutex> lk(g_pendingPublishMtx);
             auto it = g_pendingPublish.find(key);
-            if (it == g_pendingPublish.end()) return;
+            if (it == g_pendingPublish.end()) return true;
             fut = it->second.fut;
             gen = it->second.generation;
         }
@@ -99,21 +118,28 @@ void WaitForPendingPublish(uint32_t accountId, uint32_t appId) {
             // Runs on BMainLoop (BeginBatch handler); a hard fut.wait() here starved the
             // frame watchdog while a prior batch's publish held its barrier. Pump the job
             // coroutine instead, polling with wait_for(0). Degrades to a plain spin off Steam.
-            CoopYield::PumpUntil([&fut]() {
-                return fut.wait_for(std::chrono::seconds(0)) ==
-                       std::future_status::ready;
+            // With a Steam-wait budget (CloudProviderBudget) give up once it is spent.
+            bool ready = false;
+            CoopYield::PumpUntil([&fut, &ready]() {
+                ready = fut.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                return ready || CloudProviderBudget::RemainingMs() == 0;
             });
+            if (!ready) {
+                LOG("[AppState] WaitForPendingPublish app %u: earlier publish still running; "
+                    "not waiting longer while Steam waits", appId);
+                return false;  // barrier stays for the next caller
+            }
         }
         {
             std::lock_guard<std::mutex> lk(g_pendingPublishMtx);
             auto it = g_pendingPublish.find(key);
             // Only erase our generation; a newer barrier means loop again.
-            if (it == g_pendingPublish.end()) return;
+            if (it == g_pendingPublish.end()) return true;
             if (it->second.generation != gen) {
                 continue;  // a newer barrier appeared; wait on it too
             }
             g_pendingPublish.erase(it);
-            return;
+            return true;
         }
     }
 }
@@ -348,6 +374,13 @@ static StateFetchResult FetchCloudStateLive(uint32_t accountId, uint32_t appId,
         // AutoCloudImport repopulates from disk if local files exist.
         LOG("[AppState] FetchCloudState app %u: loaded state CN=%llu, %zu files",
             appId, state.cn, state.files.size());
+        {
+            std::vector<std::vector<uint8_t>> shas;
+            shas.reserve(state.files.size());
+            for (const auto& [name, fe] : state.files) shas.push_back(fe.sha);
+            RecordBlobsOfPublishedState(accountId, appId, shas);
+        }
+        if (auto hook = g_stateLoadedHook.load()) hook(accountId, appId, state.cn);
         return { StateFetchStatus::Ok, std::move(state) };
     }
 
@@ -460,11 +493,21 @@ static std::mutex& g_boundedMtx = *new std::mutex();
 static std::unordered_set<uint64_t>& g_boundedInflightKeys =
     *new std::unordered_set<uint64_t>();                     // apps with a live worker
 static std::atomic<int> g_boundedWorkerCount{0};
+// Running bounded fetches, so a serve caller can wait on one instead of sending
+// its own lookups: {result, publish epoch when it started}.
+static std::unordered_map<uint64_t, std::pair<std::shared_future<StateFetchResult>, uint64_t>>&
+    g_boundedRunning = *new std::unordered_map<
+        uint64_t, std::pair<std::shared_future<StateFetchResult>, uint64_t>>();
+// Bumped by every successful publish. A fetch that started before a publish may
+// predate it, so only fetches from the current epoch are shared.
+static std::atomic<uint64_t> g_publishEpoch{0};
 static std::atomic<int64_t> g_providerSlowUntilMs{0};       // circuit-breaker deadline
 static std::atomic<int> g_consecutiveTimeouts{0};           // reset on any successful fetch
 static constexpr int kMaxBoundedWorkers = 4;
 static constexpr int kCircuitCooldownMs = 8000;             // serve-local window once circuit opens
 static constexpr int kCircuitTripThreshold = 2;             // consecutive timeouts before opening
+static constexpr uint64_t kFetchLatencyAllowanceMs = 1000;  // round trips on top of pacing
+static constexpr int kStateFetchCalls = 3;                  // requests in a typical state fetch
 
 StateFetchResult FetchCloudStateBounded(uint32_t accountId, uint32_t appId,
                                         int deadlineMs) {
@@ -487,16 +530,28 @@ StateFetchResult FetchCloudStateBounded(uint32_t accountId, uint32_t appId,
     }
     if (!spawn) return { StateFetchStatus::Timeout, {} };
 
+    // A state fetch takes about three requests (folder and file lookups, the
+    // download). If the provider's rate limiting already rules out finishing in
+    // time, start the fetch for the cache but don't make Steam wait for it.
+    const uint64_t pacingMs = g_stateProvider ? g_stateProvider->PacingDelayMs(kStateFetchCalls) : 0;
+    const bool cannotFinish = pacingMs + kFetchLatencyAllowanceMs > (uint64_t)deadlineMs;
+
     // Detached worker: late completions warm the serve cache without blocking Steam.
     auto promise = std::make_shared<std::promise<StateFetchResult>>();
-    auto future = promise->get_future();
+    std::shared_future<StateFetchResult> future = promise->get_future().share();
+    {
+        std::lock_guard<std::mutex> lk(g_boundedMtx);
+        g_boundedRunning[key] = {future, g_publishEpoch.load(std::memory_order_acquire)};
+    }
     std::thread([accountId, appId, key, promise]() {
+        CloudProviderPriority::Scope steamWaits;   // a Steam RPC is waiting on this fetch
             // RAII: release inflight slot even on throw (bad_alloc -> std::terminate).
         struct SlotGuard {
             uint64_t key;
             ~SlotGuard() {
                 std::lock_guard<std::mutex> lk(g_boundedMtx);
                 g_boundedInflightKeys.erase(key);
+                g_boundedRunning.erase(key);
                 g_boundedWorkerCount.fetch_sub(1, std::memory_order_relaxed);
             }
         } slotGuard{key};
@@ -508,6 +563,13 @@ StateFetchResult FetchCloudStateBounded(uint32_t accountId, uint32_t appId,
             try { promise->set_value({ StateFetchStatus::FetchFailed, {} }); } catch (...) {}
         }
     }).detach();
+
+    if (cannotFinish) {
+        LOG("[AppState] FetchCloudStateBounded app %u: provider rate limiting needs %llums, "
+            "more than the %dms Steam can wait -- serving local, fetch continues in the background",
+            appId, (unsigned long long)pacingMs, deadlineMs);
+        return { StateFetchStatus::Timeout, {} };
+    }
 
     // Yield the coroutine while waiting: a hard wait here starves upload tasks and
     // causes k_EResultTimeout (result 16).
@@ -539,7 +601,8 @@ StateFetchResult FetchCloudStateBounded(uint32_t accountId, uint32_t appId,
 }
 
 // Serve-path accessor: reuse a recent snapshot when provably safe, else live.
-StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId) {
+StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId,
+                                         int64_t maxCacheAgeMs) {
     {
         std::lock_guard<std::mutex> lk(g_serveCacheMtx);
         auto it = g_serveCache.find(ServeCacheKey(accountId, appId));
@@ -549,22 +612,108 @@ StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId) {
             // Reuse only when fresh and the snapshot had no foreign session;
             // otherwise go live (under contention another machine may publish a
             // newer state at any moment).
-            if (ageMs >= 0 && ageMs < kServeCacheMaxAgeMs && !e.foreignSession) {
+            if (ageMs >= 0 && ageMs < maxCacheAgeMs && !e.foreignSession) {
                 LOG("[AppState] FetchCloudStateForServe app %u: cache hit (CN=%llu, age=%lldms)",
                     appId, (unsigned long long)e.cn, (long long)ageMs);
                 return e.result;
             }
         }
     }
-    // Miss / stale / contention -> live fetch on bg thread (unbounded; BeginBatch needs fresh CN).
-    auto fetchFut = std::async(std::launch::async, [accountId, appId]() {
-        return FetchCloudState(accountId, appId);
+    // Miss / stale / contention -> live fetch on bg thread (BeginBatch needs fresh CN).
+    // Unbounded, except on a thread Steam is waiting on (CloudProviderBudget): there
+    // it waits only for the budget left and reports Timeout, which every caller
+    // treats as "cloud unknown" (BeginBatch fails the batch, downloads serve the
+    // local manifest). The detached worker finishes anyway and warms the cache.
+    //
+    // A caller that can't wait also doesn't start a second fetch while one is
+    // already running for this app: under a provider's rate limit each extra
+    // fetch adds lookups that keep the limit tripped. It reports Timeout now;
+    // the running fetch warms the cache. Callers without a budget always fetch,
+    // so a fetch started before their call can never hand them a stale CN.
+    const uint64_t inflightKey = ServeCacheKey(accountId, appId);
+    const bool budgeted = CloudProviderBudget::Active();
+    // An upload's check (critical) runs its own fetch at save priority rather
+    // than waiting on one queued at a lower priority.
+    const bool critical = CloudProviderPriority::IsCritical();
+    std::shared_future<StateFetchResult> futureSlot;
+    {
+        static std::mutex s_inflightMtx;
+        static std::unordered_map<uint64_t, int> s_inflight;  // running fetches per app
+        // The latest running fetch per app, for callers that may share it.
+        static std::unordered_map<uint64_t, std::pair<std::shared_future<StateFetchResult>, uint64_t>>
+            s_running;
+        std::lock_guard<std::mutex> lk(s_inflightMtx);
+        const uint64_t epoch = g_publishEpoch.load(std::memory_order_acquire);
+        const auto inflight = s_inflight.find(inflightKey);
+        const bool fetchRunning = inflight != s_inflight.end() && inflight->second > 0;
+        const auto running = s_running.find(inflightKey);
+        // Share a fetch already under way for this app instead of sending a second
+        // set of lookups (each costs quota): one started by an earlier caller, or
+        // the bounded fetch a changelist started. Only one that began after the
+        // last publish, so it can't predate a newer CN.
+        std::shared_future<StateFetchResult> boundedRun;
+        {
+            std::lock_guard<std::mutex> blk(g_boundedMtx);
+            auto b = g_boundedRunning.find(inflightKey);
+            if (b != g_boundedRunning.end() && b->second.second == epoch) boundedRun = b->second.first;
+        }
+        if (!critical && fetchRunning && running != s_running.end() && running->second.second == epoch) {
+            futureSlot = running->second.first;
+        } else if (!critical && boundedRun.valid()) {
+            futureSlot = boundedRun;
+        } else if (!critical && budgeted && fetchRunning) {
+            LOG("[AppState] FetchCloudStateForServe app %u: a cloud fetch is already running "
+                "and Steam can't wait for it; reporting timeout", appId);
+            return { StateFetchStatus::Timeout, {} };
+        } else {
+            ++s_inflight[inflightKey];
+            auto promise = std::make_shared<std::promise<StateFetchResult>>();
+            futureSlot = promise->get_future().share();
+            s_running[inflightKey] = {futureSlot, epoch};
+            std::thread([accountId, appId, promise, inflightKey, critical]() {
+                CloudProviderPriority::Scope steamWaits;   // serves a Steam download or batch
+                std::optional<CloudProviderPriority::CriticalScope> save;
+                if (critical) save.emplace();
+                struct Done {
+                    uint64_t key;
+                    ~Done() {
+                        std::lock_guard<std::mutex> lk(s_inflightMtx);
+                        if (--s_inflight[key] <= 0) {
+                            s_inflight.erase(key);
+                            s_running.erase(key);
+                        }
+                    }
+                } done{inflightKey};
+                try {
+                    promise->set_value(FetchCloudState(accountId, appId));
+                } catch (...) {
+                    try { promise->set_value({ StateFetchStatus::FetchFailed, {} }); } catch (...) {}
+                }
+            }).detach();
+        }
+    }
+    auto& future = futureSlot;
+    if (budgeted && g_stateProvider) {
+        const uint64_t pacingMs = g_stateProvider->PacingDelayMs(kStateFetchCalls);
+        const long long left = CloudProviderBudget::RemainingMs();
+        if (left >= 0 && pacingMs + kFetchLatencyAllowanceMs > (uint64_t)left) {
+            LOG("[AppState] FetchCloudStateForServe app %u: provider rate limiting needs %llums, "
+                "more than the %lldms Steam can wait; reporting timeout (fetch continues in "
+                "the background)", appId, (unsigned long long)pacingMs, left);
+            return { StateFetchStatus::Timeout, {} };
+        }
+    }
+    bool ready = false;
+    CoopYield::PumpUntil([&future, &ready]() {
+        ready = future.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+        return ready || CloudProviderBudget::RemainingMs() == 0;
     });
-    CoopYield::PumpUntil([&fetchFut]() {
-        return fetchFut.wait_for(std::chrono::milliseconds(0)) ==
-               std::future_status::ready;
-    });
-    return fetchFut.get();
+    if (!ready) {
+        LOG("[AppState] FetchCloudStateForServe app %u: cloud fetch outlasts the time Steam "
+            "can wait; reporting timeout (fetch continues in the background)", appId);
+        return { StateFetchStatus::Timeout, {} };
+    }
+    return future.get();
 }
 
 bool PublishCloudState(uint32_t accountId, uint32_t appId,
@@ -633,6 +782,7 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
     // A local mutation just landed: the serve cache's snapshot is now stale.
     // Drop it so the next serve read re-fetches (and re-warms with the new cn).
     InvalidateServeCache(accountId, appId);
+    g_publishEpoch.fetch_add(1, std::memory_order_acq_rel);
 
     LOG("[AppState] PublishCloudState app %u: published CN=%llu, %zu files",
         appId, verified.cn, verified.files.size());

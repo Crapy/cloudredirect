@@ -19,7 +19,6 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
-#include <unistd.h>
 
 namespace Log { void Write(const char*, ...) {} }
 
@@ -391,6 +390,24 @@ void reconciledPlaytimeMerge() {
     assert(discounted["playtime"]["per_device"]["__legacy_linux"]["linux"].integer() == 30);
 }
 
+// The seed repairs this host's own localconfig baseline only; the stale
+// baseline in the fixture belongs to the platform the test runs on.
+#ifdef _WIN32
+constexpr const char* kHostPlatform = "windows";
+constexpr const char* kOtherPlatform = "linux";
+#else
+constexpr const char* kHostPlatform = "linux";
+constexpr const char* kOtherPlatform = "windows";
+#endif
+
+Json::Value hostPlaytimeDocument(uint32_t host, uint32_t other, uint32_t mac) {
+#ifdef _WIN32
+    return playtimeDocument(other, host, mac);
+#else
+    return playtimeDocument(host, other, mac);
+#endif
+}
+
 void seedPublishesMigrationRepair(const std::filesystem::path& root, bool otherPlatforms = false) {
     setup(root, 91);
     constexpr uint32_t app = 777;
@@ -402,8 +419,8 @@ void seedPublishesMigrationRepair(const std::filesystem::path& root, bool otherP
         "\"apps\"\n{\n\"777\"\n{\n\"Playtime\" \"541\"\n\"LastPlayed\" \"1000\"\n}\n}\n}\n}\n}\n}\n";
     StatsStore::Init(root.string(), steam.string());
     StatsStore::SetNamespacePredicate([](uint32_t id) { return id == app; });
-    auto oldCloud = playtimeDocument(148, otherPlatforms ? 90 : 0, otherPlatforms ? 11 : 0);
-    marker(oldCloud, "linux", 10, "other-deck", 148);
+    auto oldCloud = hostPlaytimeDocument(148, otherPlatforms ? 90 : 0, otherPlatforms ? 11 : 0);
+    marker(oldCloud, kHostPlatform, 10, "other-deck", 148);
     const std::string remote = Json::Stringify(oldCloud);
     std::string outgoing;
     StatsStore::SetCloudProvider([&](uint32_t id, Blob& out) {
@@ -425,11 +442,11 @@ void seedPublishesMigrationRepair(const std::filesystem::path& root, bool otherP
     assert(actualPlaytime.minutesForever == expectedTotal);
     assert(!outgoing.empty());
     const auto published = Json::Parse(outgoing);
-    assert(published["playtime"]["migration_reconcile"]["linux"]["revision"].integer() > 10);
-    assert(published["playtime"]["migration_reconcile"]["linux"]["minutes"].integer() == 0);
+    assert(published["playtime"]["migration_reconcile"][kHostPlatform]["revision"].integer() > 10);
+    assert(published["playtime"]["migration_reconcile"][kHostPlatform]["minutes"].integer() == 0);
     assert(merge(oldCloud, published)["playtime"]["minutes_forever"].integer() == expectedTotal);
     if (otherPlatforms) {
-        assert(published["playtime"]["per_device"]["__migrated_localconfig"]["windows"].integer() == 90);
+        assert(published["playtime"]["per_device"]["__migrated_localconfig"][kOtherPlatform].integer() == 90);
         assert(published["playtime"]["per_device"]["__migrated_localconfig"]["mac"].integer() == 11);
     }
     StatsStore::SetCloudProvider({}, {});
@@ -571,10 +588,13 @@ void failedPushIsRequeued(const std::filesystem::path& root) {
 }
 
 int main() {
-    char temporary[] = "/tmp/cloudredirect-account-tests-XXXXXX";
-    const char* directory = mkdtemp(temporary);
-    assert(directory != nullptr);
-    const std::filesystem::path root(directory);
+    // A fresh directory under the system temp folder (portable mkdtemp).
+    const std::filesystem::path root = std::filesystem::temp_directory_path() /
+        ("cloudredirect-account-tests-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    const bool created = std::filesystem::create_directories(root);
+    assert(created);
+    (void)created;
     const std::string json = queuedPushAndSessionSwitch(root / "queued");
     stalePullDoesNotPopulateNewAccount(root / "pull", json);
     stalePullDoesNotPopulateNewAccount(root / "seed", json, true);

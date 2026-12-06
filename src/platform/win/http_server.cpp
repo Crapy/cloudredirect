@@ -2,6 +2,7 @@
 #include "http_util.h"
 #include "file_util.h"
 #include "cloud_storage.h"
+#include "cloud_provider.h"
 #include "log.h"
 
 #include "miniz.h"
@@ -374,7 +375,12 @@ static void HandleClient(SOCKET client) {
         if (ParseBlobPath(path, "/download/", accountId, appId, filename)) {
             // Use RetrieveBlob which checks local cache first, then fetches from cloud on-demand
             bool found = false;
-            std::vector<uint8_t> data = CloudStorage::RetrieveBlob(accountId, appId, filename, &found);
+            CloudProviderPriority::Scope steamWaits;   // Steam's download goes before background work
+            // Serve the version the ClientFileDownload answer promised; Steam
+            // rejects any other bytes.
+            const std::string promised = CloudStorage::PromisedShaHex(accountId, appId, filename);
+            std::vector<uint8_t> data = CloudStorage::RetrieveBlob(accountId, appId, filename, &found,
+                                                                   promised);
 
             if (found) {
                 LOG("[HTTP] GET %s -> serving %zu bytes (app %u, file %s)",

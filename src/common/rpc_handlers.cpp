@@ -31,6 +31,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <future>
 #include <memory>
 #include <optional>
@@ -47,15 +48,23 @@ namespace CloudIntercept {
 // Defined with the publish helpers before HandleCompleteBatch.
 void MaybeStartCatchUpPublish(uint32_t accountId, uint32_t appId,
                               uint64_t localCN, uint64_t cloudCN);
+namespace {  // defined with the publish helpers below
+static bool HasPendingPublishFor(uint32_t accountId, uint32_t appId, uint64_t cn);
+}
 
 // per-app upload batch tracking -- state lives in batch_tracker.cpp
 
 static std::mutex g_conflictMutex;
 static std::unordered_set<uint64_t> g_conflictKeepLocal;
+// Apps whose next upload may replace cloud versions this device never had: the
+// user chose this device's copy in Steam's conflict prompt. Cleared by that upload.
+static std::unordered_set<uint64_t> g_conflictOverwriteAllowed;
 
 void RecordConflictResolution(uint32_t appId, bool choseLocal) {
     const uint64_t key = (static_cast<uint64_t>(GetAccountId()) << 32) | appId;
     std::lock_guard<std::mutex> lock(g_conflictMutex);
+    if (choseLocal) g_conflictOverwriteAllowed.insert(key);
+    else g_conflictOverwriteAllowed.erase(key);
     if (choseLocal) {
         g_conflictKeepLocal.insert(key);
         LOG("[NS] ConflictResolution app=%u: user chose keep-local, will skip pre-restore", appId);
@@ -596,8 +605,14 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         if (repeatCall) {
             // CN probe; on change, invalidate cache and fall through to full fetch.
             bool probeNeeded = CloudStorage::IsCloudActive() && cachedCN > 0;
-            uint64_t remoteCN = probeNeeded
-                ? CloudStorage::FetchCloudCN(accountId, appId) : cachedCN;
+            uint64_t remoteCN = cachedCN;
+            if (probeNeeded) {
+                // Short budget of its own: under rate limiting the probe could
+                // otherwise spend the whole Steam-wait budget before the bounded
+                // full fetch below even starts. A failed probe falls through to it.
+                CloudProviderBudget::Scope probeBudget(std::chrono::milliseconds(4000));
+                remoteCN = CloudStorage::FetchCloudCN(accountId, appId);
+            }
             if (probeNeeded && remoteCN == 0) {
                 // Probe failed; invalidate cache and fall through to full fetch.
                 LOG("[NS-CL] GetAppFileChangelist app=%u: CN probe failed, invalidating cache",
@@ -646,8 +661,14 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         // Bounded: timeout falls through to local-manifest fallback (background fetch
         // warms cache). Stay under the 15s BMainLoop watchdog.
         static constexpr int kChangelistFetchDeadlineMs = 12000;
+        // Also within what is left of this RPC's Steam-wait budget (the CN probe
+        // above may have used some of it).
+        int fetchDeadlineMs = kChangelistFetchDeadlineMs;
+        const long long budgetLeft = CloudProviderBudget::RemainingMs();
+        if (budgetLeft >= 0 && budgetLeft < fetchDeadlineMs)
+            fetchDeadlineMs = static_cast<int>(budgetLeft);
         auto stateResult = CloudStorage::FetchCloudStateBounded(
-            accountId, appId, kChangelistFetchDeadlineMs);
+            accountId, appId, fetchDeadlineMs);
         if (stateResult.status == CloudStorage::StateFetchStatus::Ok) {
             auto& state = stateResult.state;
             cloudCN = state.cn;
@@ -686,6 +707,48 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             LOG("[NS-CL] GetAppFileChangelist app=%u: cloud state fetch failed (status=%d), using local",
                 appId, static_cast<int>(stateResult.status));
         }
+    }
+
+    // A fresh cloud state didn't fit in the time Steam can wait. Never present this
+    // device's copy as current without evidence: that let Steam launch a game on
+    // an older save while the cloud had a newer one, and upload over it at exit.
+    //  - The newest cloud state this session fetched is at least as new as this
+    //    device: answer from it as if just fetched (Steam downloads what differs).
+    //  - This device is ahead (its own unpublished commit): its copy is newest.
+    //  - Nothing known: fail, so Steam reports it couldn't sync and retries,
+    //    instead of syncing from an unverified copy.
+    if (inconclusiveFetch) {
+        const uint64_t localCnNow = LocalStorage::GetChangeNumber(accountId, appId);
+        const bool deviceAhead = PendingOpsJournal::HasInterruptedUpload(accountId, appId) ||
+                                 HasPendingPublishFor(accountId, appId, localCnNow);
+        CloudStorage::CloudAppState known;
+        int64_t knownAgeMs = 0;
+        const bool haveKnown =
+            CloudStorage::PeekLastKnownCloudState(accountId, appId, &known, &knownAgeMs);
+        if (haveKnown && known.cn >= localCnNow && !deviceAhead) {
+            cloudCN = known.cn;
+            appBuildIdHwm = known.appBuildId;
+            for (const auto& [name, fe] : known.files) {
+                CloudStorage::ManifestEntry me;
+                me.sha = fe.sha;
+                me.timestamp = fe.timestamp;
+                me.size = fe.size;
+                cloudManifest[name] = std::move(me);
+                cloudFileEntries[name] = fe;
+            }
+            haveCloudManifest = true;
+            inconclusiveFetch = false;
+            LOG("[NS-CL] GetAppFileChangelist app=%u: cloud fetch didn't fit; answering from "
+                "the cloud state fetched %llds ago (CN=%llu, %zu files; local CN=%llu)",
+                appId, (long long)(knownAgeMs / 1000), (unsigned long long)known.cn,
+                known.files.size(), (unsigned long long)localCnNow);
+        } else if (!deviceAhead && !(haveKnown && known.cn < localCnNow)) {
+            LOG("[NS-CL] GetAppFileChangelist app=%u: cloud state unknown (no fetch fit, none "
+                "known this session) -- failing so Steam doesn't sync from an unverified copy; "
+                "it will retry", appId);
+            return RpcResult(PB::Writer(), kEResultFail);
+        }
+        // else: this device holds the newest copy; serve it below (inconclusive path).
     }
 
     // A local commit whose state publish was cut off (Steam exited first) leaves
@@ -770,6 +833,18 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             "localCN=%llu, %zu cloud files); returning empty delta at CN=%llu to protect "
             "unpublished local content",
             appId, cloudCN, guardLocalCN, cloudManifest.size(), serverChangeNumber);
+    } else if (haveCloudManifest && haveFetchedState && guardLocalCN > cloudCN &&
+               clientChangeNumber >= cloudCN &&
+               HasPendingPublishFor(accountId, appId, guardLocalCN)) {
+        // This device committed CN guardLocalCN but its publish hasn't landed yet
+        // (it is being resumed). The cloud state is older than what Steam already
+        // has, so serving it would offer Steam older copies of its own files.
+        serverChangeNumber = clientChangeNumber > cloudCN ? clientChangeNumber : cloudCN;
+        responseIsDelta = true;
+        LOG("[NS-CL] GetAppFileChangelist app=%u: local CN %llu not yet published (cloud CN "
+            "%llu); returning empty delta at CN=%llu to protect local saves",
+            appId, (unsigned long long)guardLocalCN, (unsigned long long)cloudCN,
+            (unsigned long long)serverChangeNumber);
     } else if (haveCloudManifest && !cloudManifest.empty()) {
         SetRpcCrashContext("GetChangelist:manifest-delta", "Cloud.GetAppFileChangelist#1", appId);
         // Steam-faithful delta: compute diff between clientCN snapshot and current manifest.
@@ -1458,7 +1533,13 @@ RpcResult HandleBeginBatch(uint32_t appId, const std::vector<PB::Field>& reqBody
     // If a previous batch's cloud publish is still in-flight, wait for it so
     // FetchCloudStateForServe sees the fresh CN. Typically a no-op (single batch)
     // or instant (publish already landed between batches).
-    CloudStorage::WaitForPendingPublish(accountId, appId);
+    if (!CloudStorage::WaitForPendingPublish(accountId, appId)) {
+        // The earlier publish is still running (rate limited?) and Steam can't wait
+        // for it. Without it the cloud CN is unknown: fail; Steam retries the batch.
+        LOG("[NS] BeginBatch app=%u: earlier publish still running -- failing batch; "
+            "Steam will retry", appId);
+        return RpcResult(PB::Writer(), kEResultFail);
+    }
 
     // The CN returned here is what Steam records as synced and what we must publish
     // at CompleteBatch -- they have to match, or Steam re-downloads what it just
@@ -1469,6 +1550,7 @@ RpcResult HandleBeginBatch(uint32_t appId, const std::vector<PB::Field>& reqBody
         // Runs on Steam's BeginAppUploadBatch thread; time it (serve-cached, usually
         // fast, but a cache miss does a live fetch that could stall the main loop).
         auto tbb = std::chrono::steady_clock::now();
+        CloudProviderPriority::CriticalScope saving;   // an upload: before other games' checks
         auto cloud = CloudStorage::FetchCloudStateForServe(accountId, appId);
         auto bbMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - tbb).count();
@@ -1477,6 +1559,51 @@ RpcResult HandleBeginBatch(uint32_t appId, const std::vector<PB::Field>& reqBody
                 "(on Steam's thread)", appId, (long long)bbMs);
         if (cloud.status == CloudStorage::StateFetchStatus::Ok) {
             cloudCN = cloud.state.cn;
+            // Refuse an upload that would replace a cloud version this device
+            // never had (another device saved since this one last synced). Steam
+            // re-syncs, sees the newer cloud save and asks the user which to keep.
+            const uint64_t key = (static_cast<uint64_t>(accountId) << 32) | appId;
+            bool overwriteAllowed;
+            {
+                std::lock_guard<std::mutex> lock(g_conflictMutex);
+                overwriteAllowed = g_conflictOverwriteAllowed.count(key) > 0;
+            }
+            if (!overwriteAllowed && localCN <= cloudCN) {
+                std::vector<std::string> unseen;
+                std::optional<CloudStorage::Manifest> manifest;
+                for (const auto& f : reqBody) {
+                    if ((f.fieldNum != 3 && f.fieldNum != 4) || f.wireType != PB::LengthDelimited)
+                        continue;
+                    const std::string clean = StripRootToken(
+                        std::string(reinterpret_cast<const char*>(f.data), f.dataLen));
+                    auto cit = cloud.state.files.find(clean);
+                    if (clean.empty() || cit == cloud.state.files.end() || cit->second.sha.empty())
+                        continue;                              // not in the cloud: nothing to lose
+                    const auto& cloudSha = cit->second.sha;
+                    // Seen here: the stored copy is that version (synced down or up), or
+                    // this device's last committed list has it.
+                    auto stored = LocalStorage::GetFileEntry(accountId, appId, clean);
+                    if (stored && stored->sha == cloudSha) continue;
+                    if (!manifest) manifest = CloudStorage::LoadLocalManifest(accountId, appId);
+                    auto mit = manifest->find(clean);
+                    if (mit != manifest->end() && mit->second.sha == cloudSha) continue;
+                    unseen.push_back(clean);
+                }
+                if (!unseen.empty()) {
+                    LOG("[NS] BeginBatch app=%u: %zu file(s) were changed in the cloud since this "
+                        "device last synced (cloud CN %llu, local CN %llu), e.g. %s -- refusing the "
+                        "upload so it can't overwrite them; Steam will re-sync and ask",
+                        appId, unseen.size(), (unsigned long long)cloudCN,
+                        (unsigned long long)localCN, unseen.front().c_str());
+                    return RpcResult(PB::Writer(), kEResultFail);
+                }
+            }
+            if (overwriteAllowed) {
+                std::lock_guard<std::mutex> lock(g_conflictMutex);
+                g_conflictOverwriteAllowed.erase(key);
+                LOG("[NS] BeginBatch app=%u: user chose this device's copy; uploading over the "
+                    "cloud versions", appId);
+            }
         } else if (cloud.status != CloudStorage::StateFetchStatus::NotFound) {
             // Cloud CN unknown: assigning localCN+1 could regress the cloud CN.
             // Fail the batch; Steam retries once the fetch resolves.
@@ -1887,7 +2014,113 @@ struct PublishJob {
         std::make_shared<std::unordered_map<std::string, uint32_t>>();
     std::shared_ptr<std::vector<std::string>> uploads = std::make_shared<std::vector<std::string>>();
     std::shared_ptr<std::vector<std::string>> deletes = std::make_shared<std::vector<std::string>>();
+    // Resumed publish of a commit whose own publish was cut off (Steam exited,
+    // retries ran out): its file list comes from the saved pending-publish file.
+    bool catchUp = false;
 };
+
+// The file list of a publish that hasn't reached the cloud yet, saved in the
+// app's local folder before the publish starts and removed once it lands. A
+// resumed publish needs it: the local manifest can't stand in for it (it is not
+// rebuilt from the cloud before a batch, so it can be older than the cloud for
+// files another device changed), and without the list the resumed publish
+// would publish the cloud's old content under the new CN.
+static std::string PendingPublishPath(uint32_t accountId, uint32_t appId) {
+    return LocalStorage::GetAppPath(accountId, appId) + "publish_pending.cloudredirect";
+}
+
+static std::string HexOfBytes(const std::vector<uint8_t>& bytes) {
+    static const char* kHex = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (uint8_t b : bytes) { out += kHex[b >> 4]; out += kHex[b & 15]; }
+    return out;
+}
+
+static std::vector<uint8_t> BytesOfHex(const std::string& hex) {
+    std::vector<uint8_t> out;
+    auto val = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+        const int hi = val(hex[i]), lo = val(hex[i + 1]);
+        if (hi < 0 || lo < 0) return {};
+        out.push_back((uint8_t)((hi << 4) | lo));
+    }
+    return out;
+}
+
+static void SavePendingPublish(const PublishJob& job) {
+    auto root = Json::Object();
+    root.objVal["cn"] = Json::Number((double)job.publishCN);
+    auto uploads = Json::Array();
+    for (const auto& name : *job.uploads) {
+        auto u = Json::Object();
+        u.objVal["name"] = Json::String(name);
+        auto meta = job.uploadMeta->find(name);
+        if (meta != job.uploadMeta->end()) {
+            u.objVal["sha"] = Json::String(HexOfBytes(meta->second.sha));
+            u.objVal["size"] = Json::Number((double)meta->second.size);
+            u.objVal["timestamp"] = Json::Number((double)meta->second.timestamp);
+        }
+        auto pt = job.filePlatforms->find(name);
+        if (pt != job.filePlatforms->end()) u.objVal["platforms"] = Json::Number(pt->second);
+        uploads.arrVal.push_back(std::move(u));
+    }
+    root.objVal["uploads"] = std::move(uploads);
+    auto deletes = Json::Array();
+    for (const auto& name : *job.deletes) deletes.arrVal.push_back(Json::String(name));
+    root.objVal["deletes"] = std::move(deletes);
+    if (!FileUtil::AtomicWriteText(PendingPublishPath(job.accountId, job.appId), Json::Stringify(root)))
+        LOG("[NS] Publish app %u: could not save the pending file list", job.appId);
+}
+
+static std::optional<Json::Value> ReadPendingPublish(uint32_t accountId, uint32_t appId) {
+    std::ifstream in(FileUtil::Utf8ToPath(PendingPublishPath(accountId, appId)), std::ios::binary);
+    if (!in) return std::nullopt;
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto root = Json::Parse(text);
+    if (root.type != Json::Type::Object) return std::nullopt;
+    return root;
+}
+
+// True when a saved file list exists for exactly this CN.
+static bool HasPendingPublishFor(uint32_t accountId, uint32_t appId, uint64_t cn) {
+    auto root = ReadPendingPublish(accountId, appId);
+    return root && (uint64_t)(*root)["cn"].integer() == cn;
+}
+
+static bool LoadPendingPublish(uint32_t accountId, uint32_t appId, uint64_t cn, PublishJob& job) {
+    auto root = ReadPendingPublish(accountId, appId);
+    if (!root || (uint64_t)(*root)["cn"].integer() != cn) return false;
+    for (const auto& u : (*root)["uploads"].arrVal) {
+        const std::string name = u["name"].str();
+        if (name.empty()) continue;
+        job.uploads->push_back(name);
+        if (u.has("sha")) {
+            CloudIntercept::UploadFileMeta meta;
+            meta.sha = BytesOfHex(u["sha"].str());
+            meta.size = (uint64_t)u["size"].integer();
+            meta.timestamp = (uint64_t)u["timestamp"].integer();
+            (*job.uploadMeta)[name] = std::move(meta);
+        }
+        if (u.has("platforms")) (*job.filePlatforms)[name] = (uint32_t)u["platforms"].integer();
+    }
+    for (const auto& d : (*root)["deletes"].arrVal)
+        if (!d.str().empty()) job.deletes->push_back(d.str());
+    return true;
+}
+
+// Drops the saved list once the cloud holds its CN (or a later one).
+static void ClearPendingPublish(uint32_t accountId, uint32_t appId, uint64_t cloudCN) {
+    auto root = ReadPendingPublish(accountId, appId);
+    if (!root || (uint64_t)(*root)["cn"].integer() > cloudCN) return;
+    std::error_code ec;
+    std::filesystem::remove(FileUtil::Utf8ToPath(PendingPublishPath(accountId, appId)), ec);
+}
 
 // Runs on a background thread. Returns true once the cloud holds publishCN.
 // When this call itself published, *outBase gets the cloud state it replaced,
@@ -2060,6 +2293,7 @@ bool RunPublish(const PublishJob& job,
 // Detached publish behind a pending-publish barrier, so the next BeginBatch,
 // changelist and session release wait for it.
 void StartPublish(PublishJob job) {
+    if (!job.catchUp) SavePendingPublish(job);   // survives a cut-off publish
     std::promise<void> publishPromise;
     CloudStorage::SetPendingPublish(job.accountId, job.appId,
                                     publishPromise.get_future().share());
@@ -2071,7 +2305,14 @@ void StartPublish(PublishJob job) {
         }
         CloudStorage::CloudAppState snapBase, snapPublished;
         bool didPublish = false;
-        const bool publishSucceeded = RunPublish(job, &snapBase, &snapPublished, &didPublish);
+        bool publishSucceeded;
+        {
+            CloudProviderPriority::CriticalScope saves;   // publishing a save goes before everything
+            publishSucceeded = RunPublish(job, &snapBase, &snapPublished, &didPublish);
+        }
+        // Snapshots and blob GC below are housekeeping: they wait for everything else.
+        CloudProviderPriority::LowScope housekeeping;
+        if (publishSucceeded) ClearPendingPublish(job.accountId, job.appId, job.publishCN);
         // Resolve the barrier BEFORE GC — session release must not wait on housekeeping.
         publishPromise.set_value();
         // Save snapshots, then GC (best-effort housekeeping), after the barrier.
@@ -2126,14 +2367,33 @@ void MaybeStartCatchUpPublish(uint32_t accountId, uint32_t appId,
         std::lock_guard<std::mutex> lk(g_catchUpMtx);
         if (!g_catchUpStarted.insert(key).second) return;
     }
-    LOG("[NS] CatchUp app=%u: cloud CN %llu is behind local CN %llu (an earlier "
-        "publish was cut off); publishing local state now",
-        appId, (unsigned long long)cloudCN, (unsigned long long)localCN);
     PublishJob job;
     job.accountId = accountId;
     job.appId = appId;
     job.publishCN = localCN;
+    job.catchUp = true;
+    if (!LoadPendingPublish(accountId, appId, localCN, job)) {
+        // Without the commit's file list, publishing would put the cloud's old
+        // content under the new CN (Steam would then think it was synced).
+        LOG("[NS] CatchUp app=%u: cloud CN %llu is behind local CN %llu, but the cut-off "
+            "publish's file list wasn't saved; not publishing (the next upload will)",
+            appId, (unsigned long long)cloudCN, (unsigned long long)localCN);
+        return;
+    }
+    LOG("[NS] CatchUp app=%u: cloud CN %llu is behind local CN %llu (an earlier "
+        "publish was cut off); publishing its %zu upload(s), %zu delete(s) now",
+        appId, (unsigned long long)cloudCN, (unsigned long long)localCN,
+        job.uploads->size(), job.deletes->size());
     StartPublish(std::move(job));
+}
+
+void InstallCatchUpPublishOnFetch() {
+    CloudStorage::SetStateLoadedHook([](uint32_t accountId, uint32_t appId, uint64_t cloudCN) {
+        // A publish in flight fetches the state itself: that's not a cut-off one.
+        if (accountId == 0 || CloudStorage::IsPublishPending(accountId, appId)) return;
+        const uint64_t localCN = LocalStorage::GetChangeNumber(accountId, appId);
+        if (localCN > cloudCN) MaybeStartCatchUpPublish(accountId, appId, localCN, cloudCN);
+    });
 }
 
 // CompleteAppUploadBatchBlocking
@@ -2250,6 +2510,7 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
     std::thread promoteThread(
         [accountId, appId, workerBatchId, uploads, deletes,
          promoteOk, promoteDone]() {
+            CloudProviderPriority::CriticalScope saves;   // uploading a save goes before everything
             *promoteOk = CloudStorage::PromoteStagedBatchForCommit(
                 accountId, appId, workerBatchId, *uploads, *deletes);
             promoteDone->store(true, std::memory_order_release);
@@ -2360,7 +2621,8 @@ RpcResult HandleFileDownload(uint32_t appId, const std::vector<PB::Field>& reqBo
     // Use the SHA from cloud state -- the record the changelist served Steam. The
     // local manifest cache is stale on a device that hasn't downloaded the newer
     // version, so serving its SHA would point at a blob that no longer exists.
-    auto cloud = CloudStorage::FetchCloudStateForServe(accountId, appId);
+    auto cloud = CloudStorage::FetchCloudStateForServe(accountId, appId,
+                                                       CloudStorage::kDownloadStateMaxAgeMs);
     if (cloud.status == CloudStorage::StateFetchStatus::Ok) {
         auto cit = cloud.state.files.find(cleanName);
         if (cit != cloud.state.files.end() && !cit->second.sha.empty()) {
@@ -2371,7 +2633,18 @@ RpcResult HandleFileDownload(uint32_t appId, const std::vector<PB::Field>& reqBo
     }
 
     // Fallbacks only when cloud state is unavailable (offline / not-yet-published
-    // local upload). Local manifest cache, then a direct disk stat.
+    // local upload). The stored local copy first: it is what the changelist
+    // offered Steam when the cloud fetch was inconclusive (LocalStorage file
+    // list), so the answer matches it. The local manifest can be older than that
+    // copy (a download wrote newer bytes without advancing the manifest).
+    if (sha.empty()) {
+        auto entry = LocalStorage::GetFileEntry(accountId, appId, cleanName);
+        if (entry) {
+            fileSize = entry->rawSize;
+            timestamp = entry->timestamp;
+            sha = entry->sha;
+        }
+    }
     if (sha.empty()) {
         auto manifest = CloudStorage::LoadLocalManifest(accountId, appId);
         auto it = manifest.find(cleanName);
@@ -2381,14 +2654,8 @@ RpcResult HandleFileDownload(uint32_t appId, const std::vector<PB::Field>& reqBo
             sha = it->second.sha;
         }
     }
-    if (sha.empty()) {
-        auto entry = LocalStorage::GetFileEntry(accountId, appId, cleanName);
-        if (entry) {
-            fileSize = entry->rawSize;
-            timestamp = entry->timestamp;
-            sha = entry->sha;
-        }
-    }
+    // The download must serve exactly this version (see RememberPromisedSha).
+    CloudStorage::RememberPromisedSha(accountId, appId, cleanName, sha);
     // Last resort: blob size on disk (no SHA available).
     if (sha.empty())
         fileSize = HttpServer::GetBlobSize(accountId, appId, cleanName);
