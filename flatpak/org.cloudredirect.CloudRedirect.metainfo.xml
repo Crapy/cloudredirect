@@ -38,6 +38,16 @@
   <content_rating type="oars-1.1" />
   
   <releases>
+    <release version="2.7.0" date="2026-12-06">
+      <description>
+        <p>pCloud is a new cloud provider (US and EU accounts): sign in from the
+        Cloud Provider page, or migrate existing saves to it from Google Drive,
+        OneDrive, R2 or S3. Migrations retry files a provider rate-limited.
+        Fixes a save upload refused at game exit ("Steam Cloud out of sync")
+        when an earlier Steam request's time limit was left behind. Google Drive
+        runs faster under its current request quota.</p>
+      </description>
+    </release>
     <release version="2.6.8" date="2026-12-04">
       <description>
         <p>CloudRedirect now installs as the regular CloudRedirect app
