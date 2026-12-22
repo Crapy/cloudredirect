@@ -17,13 +17,8 @@
 namespace LivePlaytime {
 namespace {
 static_assert(sizeof(void*) == 8, "The Linux Steam client requires x86-64");
-// From Player.ClientGetLastPlayedTimes#1 and CUser RTTI in the exact build
-// guarded by Linux64::ValidateBuild. All addresses are ELF virtual addresses.
-constexpr uintptr_t kWriter = 0x19009f0, kConsumeResponse = 0x1900cd0;
-constexpr uintptr_t kUserDestructor = 0x18f4280, kConstructor = 0x269a580;
-constexpr uintptr_t kInitializeBody = 0x269baa0, kDestructor = 0x2698fd0;
-constexpr uintptr_t kResponseVtable = 0x31b4708, kResponseDefaultGot = 0x32d01d8;
-constexpr uintptr_t kResponseDefault = 0x32ec2c0, kRawResponseVtable = 0x31ffa18;
+// Bindings come from Player.ClientGetLastPlayedTimes#1 and CUser RTTI in the
+// profile selected by Linux64::ValidateBuild. This layout is common to them all.
 constexpr size_t kWrapperSize = 0x50, kBodyOffset = 0x38;
 using ConstructorFn = void(*)(void*, uint32_t, uint32_t);
 using InitializeBodyFn = void(*)(void*);
@@ -146,22 +141,24 @@ bool Resolve(uintptr_t base, size_t size, ParseFromArrayFn parse) {
     if (State().installed) return State().resolved;
     State().resolved = false;
     if (!parse || !Linux64::ValidateBuild(base, size)) return false;
+    const auto* profile = Linux64::Active();
+    if (!profile) return false;
     auto resolve = [](uintptr_t rva) { return Linux64::Resolve(rva, 32); };
-    State().writer = resolve(kWriter);
-    State().userDestructor = resolve(kUserDestructor);
-    State().consume = reinterpret_cast<ConsumeResponseFn>(resolve(kConsumeResponse));
-    State().constructor = reinterpret_cast<ConstructorFn>(resolve(kConstructor));
-    State().initializeBody = reinterpret_cast<InitializeBodyFn>(resolve(kInitializeBody));
-    State().destructor = reinterpret_cast<DestructorFn>(resolve(kDestructor));
-    State().responseVtable = Linux64::Resolve(kResponseVtable, 8 * 8, false);
-    void* got = Linux64::Resolve(kResponseDefaultGot, sizeof(void*), false);
+    State().writer = resolve(profile->playtimeWriter);
+    State().userDestructor = resolve(profile->userDestructor);
+    State().consume = reinterpret_cast<ConsumeResponseFn>(resolve(profile->consumeResponse));
+    State().constructor = reinterpret_cast<ConstructorFn>(resolve(profile->messageConstructor));
+    State().initializeBody = reinterpret_cast<InitializeBodyFn>(resolve(profile->messageInitializeBody));
+    State().destructor = reinterpret_cast<DestructorFn>(resolve(profile->messageDestructor));
+    State().responseVtable = Linux64::Resolve(profile->responseVtable, 8 * 8, false);
+    void* got = Linux64::Resolve(profile->responseDefaultGot, sizeof(void*), false);
     void* rawVtable = nullptr;
     if (!State().writer || !State().userDestructor || !State().consume || !State().constructor ||
         !State().initializeBody || !State().destructor || !State().responseVtable || !got ||
         !Linux64::Read(got, &State().responseDefault, sizeof(void*)) ||
-        State().responseDefault != Linux64::Resolve(kResponseDefault, sizeof(void*), false) ||
+        State().responseDefault != Linux64::Resolve(profile->responseDefault, sizeof(void*), false) ||
         !Linux64::Read(State().responseDefault, &rawVtable, sizeof(void*)) ||
-        rawVtable != Linux64::Resolve(kRawResponseVtable, 8 * 7, false)) {
+        rawVtable != Linux64::Resolve(profile->rawResponseVtable, 8 * 7, false)) {
         LOG("[Stats] Linux64 live playtime type/function binding validation failed");
         return false;
     }
@@ -178,9 +175,9 @@ bool Resolve(uintptr_t base, size_t size, ParseFromArrayFn parse) {
         0x48,0x8d,0x50,0x70,0x48,0x83,0xc0,0x10,
         0x66,0x48,0x0f,0x6e,0xc8,0x66,0x48,0x0f
     };
-    if (!Linux64::Match(kConsumeResponse, consume, sizeof(consume)) ||
-        !Linux64::Match(kWriter + 0x20, writerAnchor, sizeof(writerAnchor)) ||
-        !Linux64::Match(kUserDestructor + 0x20, destroyAnchor, sizeof(destroyAnchor))) {
+    if (!Linux64::Match(profile->consumeResponse, consume, sizeof(consume)) ||
+        !Linux64::Match(profile->playtimeWriter + 0x20, writerAnchor, sizeof(writerAnchor)) ||
+        !Linux64::Match(profile->userDestructor + 0x20, destroyAnchor, sizeof(destroyAnchor))) {
         LOG("[Stats] Linux64 live playtime instruction validation failed");
         return false;
     }

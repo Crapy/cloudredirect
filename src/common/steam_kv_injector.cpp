@@ -87,20 +87,25 @@ bool Init() {
     bool success = false;
     std::call_once(g_initOnce, [&]() {
 #ifndef _WIN32
-        // Independently disassembled Linux64 profile, gated by ELF build ID.
+        // Independently disassembled Linux64 profile, selected by ELF build ID.
         // Use Steam's own lookup to avoid duplicating its tree/node layouts.
+        const auto* profile = Linux64::Active();
+        if (!profile) {
+            LOG("[KvInjector] Init: no validated Linux64 Steam profile");
+            return;
+        }
         ResolvedKvAddrs native;
-        native.globalEnginePtrPtr = static_cast<void**>(Linux64::Resolve(0x332d0b0, sizeof(void*), false));
-        native.getAppInfo = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x104fb20));
-        native.getSection = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x104c5f0));
-        native.readConfigU64 = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x104fde0));
-        native.kvFindKey = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x30643a0));
-        native.kvGetUint64 = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x305c8b0));
-        native.kvGetInt = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x305c390));
-        native.kvSetUint64 = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x305d9b0));
-        native.kvSetInt = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x305d970));
-        native.kvSetString = reinterpret_cast<uintptr_t>(Linux64::Resolve(0x305d820));
-        native.appInfoCacheOffset = 0x13d8; // IsCloudEnabledForApp loads engine + this offset.
+        native.globalEnginePtrPtr = static_cast<void**>(Linux64::Resolve(profile->enginePointer, sizeof(void*), false));
+        native.getAppInfo = reinterpret_cast<uintptr_t>(Linux64::Resolve(profile->getAppInfo));
+        native.getSection = reinterpret_cast<uintptr_t>(Linux64::Resolve(profile->getSection));
+        native.readConfigU64 = reinterpret_cast<uintptr_t>(Linux64::Resolve(profile->readConfigU64));
+        native.kvFindKey = reinterpret_cast<uintptr_t>(Linux64::Resolve(profile->kvFindKey));
+        native.kvGetUint64 = reinterpret_cast<uintptr_t>(Linux64::Resolve(profile->kvGetUint64));
+        native.kvGetInt = reinterpret_cast<uintptr_t>(Linux64::Resolve(profile->kvGetInt));
+        native.kvSetUint64 = reinterpret_cast<uintptr_t>(Linux64::Resolve(profile->kvSetUint64));
+        native.kvSetInt = reinterpret_cast<uintptr_t>(Linux64::Resolve(profile->kvSetInt));
+        native.kvSetString = reinterpret_cast<uintptr_t>(Linux64::Resolve(profile->kvSetString));
+        native.appInfoCacheOffset = profile->appInfoCacheOffset; // IsCloudEnabledForApp loads engine + this offset.
         Configure(native);
 #endif
         if (!g_configuredSet.load(std::memory_order_acquire)) {

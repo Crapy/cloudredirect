@@ -128,6 +128,8 @@ uint32_t GetNativeAccountId(void*) { return nativeAccount.load(); }
 }
 namespace Linux64 {
 bool ValidateBuild(uintptr_t, size_t) { return supported; }
+constexpr const Profile& kTestProfile = kProfiles[std::size(kProfiles) - 1];
+const Profile* Active() { return &kTestProfile; }
 bool Read(const void* source, void* destination, size_t length) {
     if (!source) return false;
     std::memcpy(destination, source, length);
@@ -140,17 +142,17 @@ void InitInstrumentation() {
 }
 void* Resolve(uintptr_t rva, size_t, bool) {
     switch (rva) {
-    case 0x11a8490: return sendEntry;
-    case 0x19009f0: return writerEntry ? writerEntry : reinterpret_cast<void*>(TestWriter);
-    case 0x18f4280: return destroyEntry ? destroyEntry : reinterpret_cast<void*>(TestUserDestructor);
-    case 0x1900cd0: return reinterpret_cast<void*>(TestConsume);
-    case 0x269a580: return reinterpret_cast<void*>(TestConstructor);
-    case 0x269baa0: return reinterpret_cast<void*>(TestInitialize);
-    case 0x2698fd0: return reinterpret_cast<void*>(TestDestructor);
-    case 0x31b4708: return responseVtable.data();
-    case 0x32d01d8: return &defaultPointer;
-    case 0x32ec2c0: return &defaultObject;
-    case 0x31ffa18: return rawVtable.data();
+    case kTestProfile.ccmSend: return sendEntry;
+    case kTestProfile.playtimeWriter: return writerEntry ? writerEntry : reinterpret_cast<void*>(TestWriter);
+    case kTestProfile.userDestructor: return destroyEntry ? destroyEntry : reinterpret_cast<void*>(TestUserDestructor);
+    case kTestProfile.consumeResponse: return reinterpret_cast<void*>(TestConsume);
+    case kTestProfile.messageConstructor: return reinterpret_cast<void*>(TestConstructor);
+    case kTestProfile.messageInitializeBody: return reinterpret_cast<void*>(TestInitialize);
+    case kTestProfile.messageDestructor: return reinterpret_cast<void*>(TestDestructor);
+    case kTestProfile.responseVtable: return responseVtable.data();
+    case kTestProfile.responseDefaultGot: return &defaultPointer;
+    case kTestProfile.responseDefault: return &defaultObject;
+    case kTestProfile.rawResponseVtable: return rawVtable.data();
     default: return nullptr;
     }
 }

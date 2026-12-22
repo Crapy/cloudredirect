@@ -34,7 +34,7 @@
 #include <chrono>
 #include <condition_variable>
 
-// Verified SysV AMD64 transport signatures for Linux64 profile 1794424036.
+// Verified SysV AMD64 transport signatures for the Linux64 profiles.
 using BYieldingSend_t     = int(*)(void* pThis, const char* method, void* req, void* resp, int* flags);
 using NotificationDirect_t = int(*)(void* pThis, const char* method, void* body, int* flags);
 using SyncSend2_t         = int(*)(void* pThis, const char* method, void* buf, unsigned int bufLen, void* resp, int* flags);
@@ -114,10 +114,11 @@ bool CloudHooks::ResolveProtobufHelpers(void* steamclientBase, size_t steamclien
     if (!Linux64::ValidateBuild(reinterpret_cast<uintptr_t>(steamclientBase), steamclientSize)) return false;
     static const unsigned char serializePrefix[] = {0x48,0x83,0xec,0x18,0x48,0x8b,0x07};
     static const unsigned char parsePrefix[] = {0x41,0x55,0x41,0x54,0x55,0x48,0x63,0xea,0x48,0x85,0xed};
-    if (!Linux64::Match(0x297933e, serializePrefix, sizeof(serializePrefix)) ||
-        !Linux64::Match(0x297929e, parsePrefix, sizeof(parsePrefix))) return false;
-    g_serializeToArray = reinterpret_cast<SerializeToArray_t>(Linux64::Resolve(0x297933e));
-    g_nativeParseFromArray = reinterpret_cast<NativeParseFromArray_t>(Linux64::Resolve(0x297929e));
+    const auto* profile = Linux64::Active();
+    if (!profile || !Linux64::Match(profile->protobufSerialize, serializePrefix, sizeof(serializePrefix)) ||
+        !Linux64::Match(profile->protobufParse, parsePrefix, sizeof(parsePrefix))) return false;
+    g_serializeToArray = reinterpret_cast<SerializeToArray_t>(Linux64::Resolve(profile->protobufSerialize));
+    g_nativeParseFromArray = reinterpret_cast<NativeParseFromArray_t>(Linux64::Resolve(profile->protobufParse));
     g_parseFromArray = &ParseFromArray64;
     LOG("[Hook] Validated Linux64 protobuf serializer/parser and size_t ByteSizeLong ABI");
     return g_serializeToArray && g_nativeParseFromArray;
@@ -128,7 +129,7 @@ static std::vector<uint8_t> SerializeMessage(void* msg) {
     if (!msg || !g_serializeToArray) return {};
 
     // Slot 9 returns size_t; slot 10 is the cached int size. Verified in
-    // Steam's own serialization caller at RVA 0x269c9a0.
+    // Steam's own serialization caller (docs/linux64-bindings.md).
     void** vtable = nullptr;
     void* byteSize = nullptr;
     if (!Linux64::Read(msg, &vtable, sizeof(vtable)) || !vtable ||
@@ -531,8 +532,10 @@ static uint32_t PrepareSendAccount(void* cmInterface) {
 
 static uint32_t PrepareTransportAccount(void* transport) {
     void* user = nullptr;
-    if (!transport || !Linux64::Read(static_cast<uint8_t*>(transport) + 8, &user, sizeof(user)) ||
-        !user || reinterpret_cast<uintptr_t>(user) + 0xd28 != reinterpret_cast<uintptr_t>(transport)) return 0;
+    const auto* profile = Linux64::Active();
+    if (!profile || !transport || !Linux64::Read(static_cast<uint8_t*>(transport) + 8, &user, sizeof(user)) ||
+        !user || reinterpret_cast<uintptr_t>(user) + profile->userTransportOffset !=
+            reinterpret_cast<uintptr_t>(transport)) return 0;
     return PrepareNativeUser(user);
 }
 

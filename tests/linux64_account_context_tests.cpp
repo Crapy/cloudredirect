@@ -18,18 +18,20 @@ namespace {
 std::array<uint8_t, 0x260> user{};
 uint64_t vtable = 0;
 bool matching = true;
+const Linux64::Profile* profile = &Linux64::kProfiles[0];
 void SetSteamId(uint64_t id) { std::memcpy(user.data() + 0x242, &id, sizeof(id)); }
 constexpr uint64_t Individual = (uint64_t{1} << 56) | (uint64_t{1} << 52) | (uint64_t{1} << 32);
 }
 namespace Log { void Write(const char*, ...) {} }
 namespace Linux64 {
+const Profile* Active() { return profile; }
 bool Match(uintptr_t rva, const unsigned char* bytes, size_t length) {
     constexpr unsigned char getter[] = {0x48,0x8b,0x87,0x42,0x02,0,0,0xc3};
-    return matching && rva == 0x18c3810 && length == sizeof(getter) &&
+    return matching && rva == profile->steamIdGetter && length == sizeof(getter) &&
         std::memcmp(bytes, getter, length) == 0;
 }
 void* Resolve(uintptr_t rva, size_t, bool executable) {
-    return rva == 0x31b1e08 && !executable ? &vtable : nullptr;
+    return rva == profile->userVtable && !executable ? &vtable : nullptr;
 }
 bool Read(const void* source, void* target, size_t size) {
     const auto address = reinterpret_cast<uintptr_t>(source);
@@ -65,7 +67,13 @@ int main() {
     std::memcpy(user.data(), &type, sizeof(type));
     assert(reinterpret_cast<uintptr_t>(user.data()) > UINT32_MAX);
     SetSteamId(Individual | 1234);
-    assert(GetNativeAccountId(user.data()) == 1234);
+    for (const auto& candidate : Linux64::kProfiles) {
+        profile = &candidate;
+        assert(GetNativeAccountId(user.data()) == 1234);
+    }
+    profile = nullptr; // no supported build validated yet
+    assert(GetNativeAccountId(user.data()) == 0);
+    profile = &Linux64::kProfiles[0];
     SetSteamId(Individual); // not logged in
     assert(GetNativeAccountId(user.data()) == 0);
     SetSteamId((uint64_t{1} << 56) | (uint64_t{2} << 52) | (uint64_t{1} << 32) | 1234);

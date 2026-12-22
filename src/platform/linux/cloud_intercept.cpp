@@ -345,14 +345,15 @@ uint32_t GetAccountId() {
 uint32_t GetCurrentAccountId() { return g_accountId.load(std::memory_order_acquire); }
 
 uint32_t GetNativeAccountId(void* user) {
-    // CUser vtable slot 5 (0x18c3810) is mov rax,[rdi+0x242]; ret.
+    // CUser vtable slot 5 is mov rax,[rdi+0x242]; ret.
     // The same packed SteamID is put into CCM message headers from CUser+0x50.
     constexpr unsigned char getter[] = {0x48,0x8b,0x87,0x42,0x02,0x00,0x00,0xc3};
     void* vtable = nullptr;
     uint64_t steamId = 0;
-    if (!user || !Linux64::Match(0x18c3810, getter, sizeof(getter)) ||
+    const auto* profile = Linux64::Active();
+    if (!user || !profile || !Linux64::Match(profile->steamIdGetter, getter, sizeof(getter)) ||
         !Linux64::Read(user, &vtable, sizeof(vtable)) ||
-        vtable != Linux64::Resolve(0x31b1e08, sizeof(void*), false) ||
+        vtable != Linux64::Resolve(profile->userVtable, sizeof(void*), false) ||
         !Linux64::Read(static_cast<uint8_t*>(user) + 0x242, &steamId, sizeof(steamId))) return 0;
     const auto universe = steamId >> 56;
     const auto accountType = (steamId >> 52) & 0xf;

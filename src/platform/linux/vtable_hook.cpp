@@ -20,7 +20,6 @@ namespace VtableHook {
 namespace {
 static_assert(sizeof(void*) == 8, "Only the Linux64 Steam client is supported");
 constexpr size_t kTransportSlots[] = {5, 7, 8};
-constexpr uintptr_t kTransportTargets[] = {0x11932d0, 0x1192960, 0x11938c0};
 
 std::mutex& PatchMutex() {
     static auto* mutex = new std::mutex;
@@ -170,16 +169,21 @@ uintptr_t FindSteamclient(size_t& outSize) {
 
 void** FindTransportVtable(uintptr_t base, size_t size) {
     if (!Linux64::ValidateBuild(base, size)) return nullptr;
-    auto** table = static_cast<void**>(Linux64::Resolve(0x3167910, 11 * sizeof(void*), false));
+    const auto* profile = Linux64::Active();
+    if (!profile) return nullptr;
+    const uintptr_t targets[] = {profile->sendMessage, profile->notificationDirect, profile->syncSend2};
+    auto** table = static_cast<void**>(Linux64::Resolve(profile->transportVtable, 11 * sizeof(void*), false));
     for (size_t i = 0; i < 3; ++i)
-        if (!SlotEquals(table, kTransportSlots[i], kTransportTargets[i])) return nullptr;
+        if (!SlotEquals(table, kTransportSlots[i], targets[i])) return nullptr;
     return table;
 }
 
 void** FindRemoteStorageVtable(uintptr_t base, size_t size) {
     if (!Linux64::ValidateBuild(base, size)) return nullptr;
-    auto** table = static_cast<void**>(Linux64::Resolve(0x31b9d00, 32 * sizeof(void*), false));
-    return SlotEquals(table, 24, 0x197eda0) ? table : nullptr;
+    const auto* profile = Linux64::Active();
+    if (!profile) return nullptr;
+    auto** table = static_cast<void**>(Linux64::Resolve(profile->remoteStorageVtable, 32 * sizeof(void*), false));
+    return SlotEquals(table, 24, profile->isCloudEnabledForApp) ? table : nullptr;
 }
 
 bool InstallHooks(void** table, VtableInfo& info) {
@@ -212,7 +216,8 @@ bool RemoveHooks(VtableInfo& info, bool processExiting) {
 
 bool InstallCloudEnabledHook(void** table, CloudEnabledHookInfo& info) {
     std::lock_guard<std::mutex> lock(PatchMutex());
-    if (info.vtable || !SlotEquals(table, 24, 0x197eda0)) return false;
+    const auto* profile = Linux64::Active();
+    if (info.vtable || !profile || !SlotEquals(table, 24, profile->isCloudEnabledForApp)) return false;
     void* original = nullptr;
     if (!Linux64::Read(table + 24, &original, sizeof(original))) return false;
     info.vtable = table; info.slotIndex = 24; info.origSlot = original;

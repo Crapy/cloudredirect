@@ -220,6 +220,23 @@ int main() {
     assert(Linux64::BuildId(base) == std::string(40, 'a'));
     assert(!Linux64::ValidateBuild(base, page));
     assert(!Linux64::Resolve(0));
+    assert(!Linux64::Active());
+    // Each supported build ID selects its own bindings. A different size makes
+    // ValidateBuild inspect the note again instead of using its cached result.
+    size_t moduleSize = page;
+    for (const auto& profile : Linux64::kProfiles) {
+        for (size_t i = 0; i < 20; ++i) {
+            unsigned byte = 0;
+            assert(sscanf(profile.buildId + i * 2, "%2x", &byte) == 1);
+            memory[272 + i] = static_cast<unsigned char>(byte);
+        }
+        assert(Linux64::ValidateBuild(base, moduleSize));
+        assert(Linux64::Active() == &profile);
+        moduleSize += page;
+    }
+    // One changed byte is a different, unsupported build.
+    memory[272] ^= 1;
+    assert(!Linux64::ValidateBuild(base, moduleSize));
     note->n_descsz = UINT_MAX;
     assert(Linux64::BuildId(base).empty());
     munmap(memory, page * 3);

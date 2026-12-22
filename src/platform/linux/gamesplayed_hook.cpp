@@ -14,8 +14,7 @@
 namespace GamesPlayedHook {
 namespace {
 static_assert(sizeof(void*) == 8, "The Linux Steam client requires x86-64");
-// ELF virtual addresses for Linux64::kBuildId, not offsets in the file.
-constexpr uintptr_t kSend = 0x11a8490;
+// CProtoBufMsg layout, identical in every Linux64 profile.
 constexpr size_t kMessageType = 0x28;
 constexpr size_t kMessageBody = 0x38;
 // Remove() runs during Steam's exit, when a thread can stay parked inside the
@@ -111,14 +110,16 @@ bool Install(uintptr_t base, size_t size) {
     if (State().retainedForExit) return false;
     if (State().listener) return true;
     if (!State().serializer.load(std::memory_order_acquire) || !Linux64::ValidateBuild(base, size)) return false;
-    void* send = Linux64::Resolve(kSend, 0x140);
+    const auto* profile = Linux64::Active();
+    if (!profile) return false;
+    void* send = Linux64::Resolve(profile->ccmSend, 0x140);
     // An existing plugin may redirect the entry. Validate an unchanged body
     // anchor and let Gum's checked relocator handle the actual entry code.
     constexpr unsigned char anchor[] = {
         0x01,0x00,0x00,0x8b,0x90,0x90,0x00,0x00,
         0x00,0x85,0xd2,0x75,0x73,0x81,0x48,0x10
     };
-    if (!send || !Linux64::Match(kSend + 0x20, anchor, sizeof(anchor))) {
+    if (!send || !Linux64::Match(profile->ccmSend + 0x20, anchor, sizeof(anchor))) {
         LOG("[Stats] Linux64 CCMInterface::Send binding validation failed");
         return false;
     }

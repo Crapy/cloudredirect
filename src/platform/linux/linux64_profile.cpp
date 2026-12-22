@@ -17,6 +17,7 @@ namespace Linux64 {
 struct ProfileState {
     std::mutex mutex;
     std::atomic<uintptr_t> base{0};
+    std::atomic<const Profile*> profile{nullptr};
     size_t size = 0;
     std::vector<Range> ranges;
 };
@@ -106,18 +107,28 @@ bool ValidateBuild(uintptr_t base, size_t size) {
         return true;
     }
     const auto id = BuildId(base);
-    if (id != kBuildId) {
-        Log::Error("Unsupported Linux64 steamclient build ID '%s'; expected '%s'. No hooks installed.", id.c_str(), kBuildId);
+    const Profile* profile = nullptr;
+    std::string supported;
+    for (const auto& candidate : kProfiles) {
+        if (id == candidate.buildId) profile = &candidate;
+        if (!supported.empty()) supported += ", ";
+        supported += candidate.steamBuild;
+    }
+    if (!profile) {
+        Log::Error("Unsupported Linux64 steamclient build ID '%s'; supported Steam builds: %s. No hooks installed.",
+                   id.c_str(), supported.c_str());
         return false;
     }
     if (!size || size > UINTPTR_MAX - base) return false;
     state.ranges = ReadMappings();
     state.size = size;
+    state.profile.store(profile, std::memory_order_release);
     state.base.store(base, std::memory_order_release);
-    Log::Info("Validated Linux64 Steam %s, ELF build ID %s", kSteamBuild, kBuildId);
+    Log::Info("Validated Linux64 Steam %s, ELF build ID %s", profile->steamBuild, profile->buildId);
     return true;
 }
 
+const Profile* Active() { return State().profile.load(std::memory_order_acquire); }
 uintptr_t Base() { return State().base.load(std::memory_order_acquire); }
 
 void* Resolve(uintptr_t rva, size_t length, bool executable) {

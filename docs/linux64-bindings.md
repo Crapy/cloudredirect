@@ -1,15 +1,18 @@
 # Verified Linux64 Steam bindings
 
-This profile was derived from the Linux x86-64 `steamclient.so` running on the
-Steam Deck during the November 2026 port. The binary is not included in this
-repository. Addresses below are ELF virtual addresses relative to the module's
-load bias; they are **not file offsets** and are not Windows offsets.
+`Linux64::kProfiles` holds one profile per supported Steam build. The first was
+derived from the Linux x86-64 `steamclient.so` running on the Steam Deck during
+the November 2026 port, and the sections below describe it. The values for the
+newer build are under [Steam build 1797451042](#steam-build-1797451042). The
+binaries are not included in this repository. Addresses below are ELF virtual
+addresses relative to the module's load bias; they are **not file offsets** and
+are not Windows offsets.
 
 | Property | Inspected value |
 | --- | --- |
 | Steam client build | `1794424036` |
 | GNU ELF build ID | `4deee2e046585841fb7bbc19a90e4286754be04a` |
-| SHA-256 | `53bdabbbb63fff0146a459f1f40dc9208661f329810557c462404ba523188bf11` |
+| SHA-256 | `53bdabbbb63fff0146a459f1f40dc9208661f329810557c462404ba52318bf11` |
 | ELF class / machine / byte order | ELF64 / EM_X86_64 / little endian |
 | C++ object ABI | Itanium vtables and RTTI, eight-byte pointers |
 | Function ABI | System V AMD64; integer/pointer arguments in RDI, RSI, RDX, RCX, R8, R9 |
@@ -17,9 +20,10 @@ load bias; they are **not file offsets** and are not Windows offsets.
 
 ## Validation contract
 
-`Linux64::ValidateBuild` requires the exact ELF build ID. Module discovery rejects
-multiple file-offset-zero `steamclient.so` mappings and uses `PT_LOAD.p_memsz` to
-include anonymous BSS. The engine pointer at `0x332d0b0` lies in that BSS; sizing
+`Linux64::ValidateBuild` requires the exact ELF build ID of a listed profile and
+selects that profile's bindings. Module discovery rejects multiple
+file-offset-zero `steamclient.so` mappings and uses `PT_LOAD.p_memsz` to include
+anonymous BSS. The engine pointer at `0x332d0b0` lies in that BSS; sizing
 the module from file-backed `/proc/self/maps` entries alone is insufficient.
 
 Resolution checks mapped readable/executable ranges before returning an address.
@@ -138,6 +142,74 @@ preserved legacy residuals, repeated merges, and cross-platform history.
 
 Use callable cache lookup instead of the old i386 tree offsets/strides. The
 64-bit setter must not split its value into separate low/high arguments.
+
+## Steam build 1797451042
+
+| Property | Inspected value |
+| --- | --- |
+| Steam client build | `1797451042` (Steam Deck stable, December 2026) |
+| GNU ELF build ID | `59231c0966e57d25c829dcabf89450fca53f9b37` |
+| SHA-256 | `4df65bc625b14bdc14254bd9a7930d21a6df4e2c8fbd4e9b5f5a38e440cf1b54` |
+
+| Binding | 1794424036 | 1797451042 |
+| --- | --- | --- |
+| CClientUnifiedServiceTransport vtable | `0x3167910` | `0x34bbb50` |
+| BYieldingSendMessageAndGetReply (slot 5) | `0x11932d0` | `0x12c2f30` |
+| NotificationDirect (slot 7) | `0x1192960` | `0x12c25c0` |
+| SyncSend2 (slot 8) | `0x11938c0` | `0x12c3520` |
+| CUserRemoteStorage vtable | `0x31b9d00` | `0x350eb80` |
+| IsCloudEnabledForApp (slot 24) | `0x197eda0` | `0x1aca220` |
+| Protobuf parse | `0x297929e` | `0x2aeab1e` |
+| Protobuf serialization | `0x297933e` | `0x2aeabbe` |
+| Serialization caller (ABI evidence) | `0x269c9a0` | `0x280b850` |
+| CUser vtable | `0x31b1e08` | `0x3506c50` |
+| SteamID getter (slot 5) | `0x18c3810` | `0x1a08900` |
+| CCMInterface::Send | `0x11a8490` | `0x12d9330` |
+| Stats sender calling it (ABI evidence) | `0x10f0550` | `0x121e420` |
+| Playtime writer | `0x19009f0` | `0x1a4a710` |
+| Raw-response consumer | `0x1900cd0` | `0x1a4a9f0` |
+| CUser nondeleting destructor | `0x18f4280` | `0x1a3bac0` |
+| CProtoBufMsg constructor | `0x269a580` | `0x28092e0` |
+| CProtoBufMsg body initialization | `0x269baa0` | `0x280a830` |
+| CProtoBufMsg destructor | `0x2698fd0` | `0x2807c20` |
+| Typed last-played response vtable | `0x31b4708` | `0x3509570` |
+| Response default-object GOT slot | `0x32d01d8` | `0x3671850` |
+| Raw response default object | `0x32ec2c0` | `0x368df60` |
+| Raw response vtable | `0x31ffa18` | `0x3554d28` |
+| Natural last-played RPC refresh (ABI evidence) | `0x1912c90` | `0x1a5da80` |
+| Global CClientEngine pointer | `0x332d0b0` | `0x36d1390` |
+| GetAppInfo | `0x104fb20` | `0x116aba0` |
+| GetSection | `0x104c5f0` | `0x1168350` |
+| ReadConfigU64 | `0x104fde0` | `0x116ae60` |
+| KeyValues FindKey | `0x30643a0` | `0x33b32c0` |
+| KeyValues GetUint64 | `0x305c8b0` | `0x33acf10` |
+| KeyValues GetInt | `0x305c390` | `0x33ac9f0` |
+| KeyValues SetUint64 | `0x305d9b0` | `0x33adfe0` |
+| KeyValues SetInt | `0x305d970` | `0x33adfa0` |
+| KeyValues SetString | `0x305d820` | `0x33ade50` |
+| **Unified transport inside CUser** | +`0xd28` | +`0xd98` |
+| **App-info cache inside the engine** | +`0x13d8` | +`0x14a0` |
+
+How each value was established against the first build's library:
+
+- Vtables were found again through their RTTI type names, each with one primary
+  vtable; slots 5, 7, 8 and 24 hold the functions listed above.
+- Other functions were matched on their complete instruction stream with only
+  relative addresses, 32-bit displacements and 32-bit immediates masked. Each had
+  a single match, and the remaining differences were compared one by one: source
+  line numbers and member offsets. CloudRedirect uses only the two moved offsets
+  shown in bold.
+- The CUser destructor grew with its class. It is slot 0 of the CUser vtable.
+- `FindKey` was recompiled into a different shape. All 56 uniquely matched call
+  sites of the old function call `0x33b32c0`, and it reads the same four arguments
+  (RDI, RSI, DL, RCX).
+- Data addresses come from the same instruction in matched functions. The GOT slot
+  relocates to a default object whose first pointer is the raw response vtable.
+
+Unchanged: every instruction anchor and its offset, CCMInterface at CUser +`0x50`,
+the packed SteamID at CUser +`0x242`, CUser at transport +`0x8`, the CProtoBufMsg
+fields at +`0x28` and +`0x38`, and the protobuf field tags written by all 66 Cloud,
+statistics and playtime message types that were compared.
 
 ## Revalidation and tests
 

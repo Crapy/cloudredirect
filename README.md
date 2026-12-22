@@ -63,11 +63,18 @@ archive produced by the Linux build below, with Steam closed. Python 3 is
 required by the installer. Existing Headcrab injection paths remain usable;
 the installer does not download or downgrade Steam.
 
-The verified binding profile is Steam build `1794424036`, with `steamclient.so`
-ELF build ID `4deee2e046585841fb7bbc19a90e4286754be04a`. Other builds are rejected
-before hooks are installed. A Steam update may require a new verified profile;
-see [binding evidence](docs/linux64-bindings.md) and
-[Deck verification](docs/deck-verification.md).
+These Steam builds have a binding profile, selected by the ELF build ID of
+`steamclient.so`:
+
+| Steam build | ELF build ID |
+| --- | --- |
+| `1794424036` | `4deee2e046585841fb7bbc19a90e4286754be04a` |
+| `1797451042` | `59231c0966e57d25c829dcabf89450fca53f9b37` |
+
+Other builds are rejected before hooks are installed. A Steam update may require
+a new verified profile; see [binding evidence](docs/linux64-bindings.md) and
+[Deck verification](docs/deck-verification.md). The live Deck checks below were
+made with Steam build `1794424036`.
 
 Build `8de3a14` passed all ten automated suites and live Steam Deck checks with
 Deep Rock Galactic: Survivor. Gaming Mode gameplay produced four saves whose
