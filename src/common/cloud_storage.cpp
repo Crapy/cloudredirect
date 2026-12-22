@@ -999,6 +999,16 @@ bool IsCloudActive() {
     return g_provider && g_provider->IsAuthenticated();
 }
 
+static bool g_signedOut = false;   // guarded by g_mutex
+bool IsSignedOut() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_provider ? !g_provider->IsAuthenticated() : g_signedOut;
+}
+void SetSignedOut(bool signedOut) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_signedOut = signedOut;
+}
+
 uint64_t FetchCloudCN(uint32_t accountId, uint32_t appId) {
     InflightSyncScope guard;
     if (!guard) return 0;

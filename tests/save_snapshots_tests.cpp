@@ -2,6 +2,7 @@
 // real LocalDiskProvider "cloud" in a temp folder.
 #include "save_snapshots.h"
 #include "app_state.h"
+#include "cloud_metadata_paths.h"
 #include "cloud_storage.h"
 #include "file_util.h"
 #include "local_disk_provider.h"
@@ -375,7 +376,14 @@ void TestEndToEndRestoreAndUndo() {
     CHECK(CloudState(app).cn == 2);
     CHECK(SS::List(kAccount, app).size() == snapshotsBefore);
 
+    // Left behind by an upload that failed earlier: neither may hide the restored save.
+    const std::string appDir = LocalStorage::GetAppPath(kAccount, app);
+    const auto pending = FileUtil::Utf8ToPath(appDir + CloudIntercept::kPendingPublishFilename);
+    const auto outdated = FileUtil::Utf8ToPath(appDir + CloudIntercept::kOutdatedCopiesFilename);
+    std::ofstream(pending) << "{}";
+    std::ofstream(outdated) << "{}";
     auto r = SS::Restore(kAccount, app, firstId, {});
+    CHECK(!fs::exists(pending) && !fs::exists(outdated));
     CHECK(r.ok);
     CHECK(r.newCn == 3 && r.prevCloudCn == 2 && !r.localOnly);
     CHECK(!r.preRestoreIds.empty());

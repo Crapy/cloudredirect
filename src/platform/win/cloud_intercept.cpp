@@ -4696,6 +4696,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
                 LOG("[NS] WARNING: Unknown cloud provider '%s', falling back to local-only",
                     providerName.c_str());
             }
+            CloudStorage::SetSignedOut(!provider);
         } else {
             LOG("[NS] Config: provider='%s' -- local-only mode", providerName.c_str());
         }

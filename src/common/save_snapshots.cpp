@@ -401,8 +401,13 @@ CaptureResult Capture(uint32_t accountId, uint32_t appId,
             continue;
         }
         std::vector<uint8_t> data;
-        const Fetch f = source ? source(name, ref, data) : Fetch::Error;
-        if (f == Fetch::Missing && req.allowMissing) {
+        Fetch f = Fetch::Error;
+        try {
+            if (source) f = source(name, ref, data);
+        } catch (const std::exception& e) {
+            LOG("[Snapshots] app %u: reading %s threw: %s", appId, name.c_str(), e.what());
+        }
+        if ((f == Fetch::Missing && req.allowMissing) || (f == Fetch::Error && req.allowUnreadable)) {
             r.droppedMissing.push_back(name);
             continue;
         }
@@ -417,6 +422,7 @@ CaptureResult Capture(uint32_t accountId, uint32_t appId,
         }
         if (!WriteObject(accountId, appId, ref.sha, data)) {
             r.error = "cannot store content of " + name;
+            r.cannotStore = true;
             return r;
         }
         stored.size = data.size();
@@ -441,6 +447,7 @@ CaptureResult Capture(uint32_t accountId, uint32_t appId,
     fs::create_directories(indexDir, ec);
     if (ec) {
         r.error = "cannot create snapshot folder: " + ec.message();
+        r.cannotStore = true;
         return r;
     }
     const std::string base = std::to_string(s.createdUnix) + "-" + std::to_string(s.cn) +
@@ -453,6 +460,7 @@ CaptureResult Capture(uint32_t accountId, uint32_t appId,
     const std::string json = Json::Stringify(SnapshotToJson(s));
     if (!FileUtil::AtomicWriteText(FileUtil::PathToUtf8(indexDir / (id + ".json")), json)) {
         r.error = "cannot write snapshot index";
+        r.cannotStore = true;
         return r;
     }
     LOG("[Snapshots] app %u: saved %s snapshot %s (CN %llu, %zu file(s)%s)",
@@ -545,9 +553,9 @@ bool Exists(uint32_t accountId, uint32_t appId, const std::string& id) {
     return fs::is_regular_file(IndexDir(accountId, appId) / (id + ".json"), ec);
 }
 
-bool HasSnapshotForCn(uint32_t accountId, uint32_t appId, uint64_t cn) {
+bool HasSnapshotOf(uint32_t accountId, uint32_t appId, const FileMap& files) {
     for (const auto& s : List(accountId, appId)) {
-        if (s.cn == cn && (s.kind == Kind::Auto || s.kind == Kind::Cloud)) return true;
+        if ((s.kind == Kind::Auto || s.kind == Kind::Cloud) && SameFiles(s.files, files)) return true;
     }
     return false;
 }

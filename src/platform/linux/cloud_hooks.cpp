@@ -305,6 +305,7 @@ static void EnsureInitialized() {
                     LOG("[Linux] WARNING: Unknown cloud provider '%s', falling back to local-only",
                         providerName.c_str());
                 }
+                CloudStorage::SetSignedOut(!provider);
             }
         } else {
             LOG("[Linux] No config.json at %s -- local-only mode", configPath.c_str());

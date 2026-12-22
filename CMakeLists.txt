@@ -649,6 +649,23 @@ if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/tests/save_snapshots_tests.cpp")
         add_test(NAME ${_cr_test} COMMAND ${_cr_test})
         set_tests_properties(${_cr_test} PROPERTIES TIMEOUT 120)
     endforeach()
+
+    # The Cloud RPC handlers over the same objects: failed uploads must arrive later.
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/failed_upload_recovery_tests.cpp")
+        add_executable(failed_upload_recovery_tests
+            tests/failed_upload_recovery_tests.cpp ${_cr_win_snapshot_test_sources}
+            src/common/rpc_handlers.cpp src/common/batch_tracker.cpp src/common/batch_merge.cpp
+            src/common/remotecache_repair.cpp src/common/protobuf.cpp)
+        target_include_directories(failed_upload_recovery_tests PRIVATE
+            src/common src/providers src/platform/win)
+        target_compile_definitions(failed_upload_recovery_tests PRIVATE CLOUDREDIRECT_TESTING
+            MINIZ_NO_STDIO CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
+        target_compile_options(failed_upload_recovery_tests PRIVATE /UNDEBUG)
+        target_link_libraries(failed_upload_recovery_tests PRIVATE
+            Shlwapi Advapi32 ws2_32 winhttp Crypt32 Shell32 Ole32 Psapi)
+        add_test(NAME failed_upload_recovery_tests COMMAND failed_upload_recovery_tests)
+        set_tests_properties(failed_upload_recovery_tests PROPERTIES TIMEOUT 120)
+    endif()
 endif()
 
 if(UNIX AND TARGET CloudRedirect::NativeHttp AND
@@ -713,6 +730,26 @@ if(UNIX AND TARGET CloudRedirect::NativeHttp AND
             CloudRedirect::NativeHttp pthread dl)
         add_test(NAME cloud_work_queue_shutdown_tests COMMAND cloud_work_queue_shutdown_tests)
         set_tests_properties(cloud_work_queue_shutdown_tests PROPERTIES TIMEOUT 120)
+    endif()
+
+    # The Cloud RPC handlers over the same objects: failed uploads must arrive later.
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/failed_upload_recovery_tests.cpp")
+        get_target_property(_cr_recovery_test_sources save_snapshots_tests SOURCES)
+        list(REMOVE_ITEM _cr_recovery_test_sources tests/save_snapshots_tests.cpp)
+        add_executable(failed_upload_recovery_tests
+            tests/failed_upload_recovery_tests.cpp ${_cr_recovery_test_sources}
+            src/common/rpc_handlers.cpp src/common/batch_tracker.cpp src/common/batch_merge.cpp
+            src/common/remotecache_repair.cpp src/common/protobuf.cpp)
+        target_include_directories(failed_upload_recovery_tests PRIVATE
+            src/common src/providers src/platform/linux)
+        target_compile_definitions(failed_upload_recovery_tests PRIVATE CLOUDREDIRECT_TESTING
+            MINIZ_NO_STDIO _GLIBCXX_USE_CXX11_ABI=0 _FILE_OFFSET_BITS=64
+            CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
+        target_compile_options(failed_upload_recovery_tests PRIVATE -UNDEBUG)
+        target_link_libraries(failed_upload_recovery_tests PRIVATE
+            CloudRedirect::NativeHttp pthread dl)
+        add_test(NAME failed_upload_recovery_tests COMMAND failed_upload_recovery_tests)
+        set_tests_properties(failed_upload_recovery_tests PROPERTIES TIMEOUT 120)
     endif()
 endif()
 

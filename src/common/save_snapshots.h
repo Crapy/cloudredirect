@@ -65,6 +65,7 @@ struct CaptureRequest {
     FileMap files;
     std::vector<std::string> rootTokens;
     bool allowMissing = false;     // drop files the source reports Missing
+    bool allowUnreadable = false;  // ... and those it can't read
     bool skipIfSameAsNewest = true; // no new snapshot when the newest has the same files
 };
 
@@ -73,6 +74,7 @@ struct CaptureResult {
     bool skippedDuplicate = false; // ok, but nothing written: newest already matches
     std::string id;
     std::string error;
+    bool cannotStore = false;      // failed on writing it, a full disk for example
     std::vector<std::string> droppedMissing;
 };
 
@@ -109,7 +111,7 @@ bool Exists(uint32_t accountId, uint32_t appId, const std::string& id);
 bool ReadObject(uint32_t accountId, uint32_t appId, const std::vector<uint8_t>& sha,
                 std::vector<uint8_t>& out);
 bool HasObject(uint32_t accountId, uint32_t appId, const std::vector<uint8_t>& sha);
-bool HasSnapshotForCn(uint32_t accountId, uint32_t appId, uint64_t cn); // auto + cloud
+bool HasSnapshotOf(uint32_t accountId, uint32_t appId, const FileMap& files); // auto + cloud
 bool Delete(uint32_t accountId, uint32_t appId, const std::string& id);
 // Drops auto/cloud snapshots beyond `keep` (newest kept), then sweeps.
 void PruneAuto(uint32_t accountId, uint32_t appId, int keep);
@@ -145,7 +147,8 @@ struct OfflineBatch {
     std::vector<std::string> deletes;
     std::unordered_map<std::string, FileRef> uploadMeta; // sha/size/timestamp per upload
 };
-void CaptureCommittedOffline(uint32_t accountId, uint32_t appId, const OfflineBatch& batch);
+// False when it can't be written now. Files whose content can't be had are left out.
+bool CaptureCommittedOffline(uint32_t accountId, uint32_t appId, const OfflineBatch& batch);
 
 // Cloud state as a snapshot; content from the store, the cache, then the cloud.
 CaptureResult CaptureCloudState(uint32_t accountId, uint32_t appId,

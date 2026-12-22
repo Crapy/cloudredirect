@@ -35,6 +35,8 @@ void SetShuttingDown();
 // Called by a worker, with the queue mutex held, right before it parks in its
 // untimed idle wait. Lets a test hold a worker inside that window.
 void SetBeforeIdleWaitHookForTesting(std::function<void()> hook);
+// No error windows from here on. For tests that use CloudStorage::Init.
+void SilenceErrorDialogsForTesting();
 #endif
 void EnqueueWork(WorkItem item);
 void DrainQueue();

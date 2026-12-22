@@ -115,7 +115,10 @@ bool LocalDiskProvider::Download(const std::string& path,
                                  std::vector<uint8_t>& outData) {
     std::string full = ToFullPath(path);
     if (full.empty()) return false;
-    std::ifstream f(FileUtil::LongPath(FileUtil::Utf8ToPath(full)), std::ios::binary);
+    const auto file = FileUtil::LongPath(FileUtil::Utf8ToPath(full));
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec)) return false;   // Linux opens folders too, then throws
+    std::ifstream f(file, std::ios::binary);
     if (!f) return false;
     outData.assign(std::istreambuf_iterator<char>(f),
                    std::istreambuf_iterator<char>());

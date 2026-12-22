@@ -102,6 +102,10 @@ struct ManifestDelta {
 // Prunes snapshots older than the most recent 100.
 void SaveManifestSnapshot(uint32_t accountId, uint32_t appId, uint64_t cn);
 
+// Removes the snapshots of these CNs. Steam gets a full list then instead of a delta
+// if it is at one of them.
+void RemoveManifestSnapshots(uint32_t accountId, uint32_t appId, uint64_t from, uint64_t to);
+
 // Check whether a manifest snapshot exists for the given CN.
 bool ManifestSnapshotExists(uint32_t accountId, uint32_t appId, uint64_t cn);
 

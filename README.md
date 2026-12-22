@@ -108,8 +108,13 @@ be undone.
 
 - **When:** every time a game's saves sync (usually when you quit the game),
   CloudRedirect records the synced state. If that sync replaces a save another
-  device uploaded, that save is kept too. Saves made while offline are recorded
-  as "Not uploaded yet".
+  device uploaded, that save is kept too. Saves that couldn't be uploaded are
+  recorded as "Not uploaded yet".
+- **When an upload fails:** the save stays on this device, and CloudRedirect
+  sends it later by itself: the next time Steam checks the game, for example when
+  you start it, or together with the game's next save. If another device saves
+  first, that save wins and is downloaded here; this device's save remains as a
+  "Not uploaded yet" snapshot that you can restore.
 - **Where:** in `snapshots/` next to the local save cache
   (`~/.config/CloudRedirect/snapshots` on Linux, `<Steam>\cloud_redirect\snapshots`
   on Windows). Identical files are stored once. Snapshots are local to the

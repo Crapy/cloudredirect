@@ -46,6 +46,9 @@ struct RpcResult {
 // the retries) as soon as any cloud fetch shows the cloud CN behind the local CN,
 // instead of only inside the game's next changelist. Call once at startup.
 void InstallCatchUpPublishOnFetch();
+#ifdef CLOUDREDIRECT_TESTING
+void SetPublishTimingForTesting(int retryDelayMs, int catchUpIntervalMs);
+#endif
 
 RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqBody);
 RpcResult HandleLaunchIntent(uint32_t appId, const std::vector<PB::Field>& reqBody);

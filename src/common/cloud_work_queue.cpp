@@ -151,6 +151,13 @@ void ShowErrorDialog(const std::string& message) {
     if (g_reporter) g_reporter(message);
 }
 
+#ifdef CLOUDREDIRECT_TESTING
+void SilenceErrorDialogsForTesting() {
+    EnsureDefaultReporter();   // else the first error would still set the default one
+    g_reporter = nullptr;
+}
+#endif
+
 static void OnCloudFailure(const char* operation, const std::string& path) {
     int fails = ++g_consecutiveFails;
     if (fails == FAIL_THRESHOLD) {

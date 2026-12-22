@@ -20,6 +20,10 @@ struct CloudAppState; // defined in app_state.h
 void Init(const std::string& localRoot, std::unique_ptr<ICloudProvider> provider);
 void Shutdown();
 bool IsCloudActive();
+// A cloud is set up, but can't be used until the player signs in again. The platform
+// says so when it doesn't even create the provider.
+bool IsSignedOut();
+void SetSignedOut(bool signedOut);
 
 bool StoreBlob(uint32_t accountId, uint32_t appId,
                const std::string& filename,

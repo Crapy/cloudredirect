@@ -31,6 +31,10 @@ inline constexpr const char* kFileTokensFilename   = "file_tokens.cloudredirect"
 inline constexpr const char* kRootTokenFilename    = "root_token.cloudredirect";
 inline constexpr const char* kDeletedFilename      = "deleted.cloudredirect";
 
+// Per-app files that only exist on this device (see rpc_handlers.cpp).
+inline constexpr const char* kPendingPublishFilename = "publish_pending.cloudredirect";
+inline constexpr const char* kOutdatedCopiesFilename = "outdated_copies.cloudredirect";
+
 // Legacy filenames (for migration - read old, write new)
 inline constexpr const char* kLegacyManifestFilename   = "manifest.dat";
 inline constexpr const char* kLegacyCNFilename         = "cn.dat";

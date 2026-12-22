@@ -22,6 +22,7 @@ struct UploadFileMeta {
 struct UploadBatchState {
     uint64_t batchId = 0;
     uint64_t assignedCN = 0;   // CN assigned by BeginAppUploadBatch (= currentCN + 1)
+    uint64_t baseCN = 0;       // cloud CN the batch was started on
     uint64_t appBuildId = 0;
     int declaredUploads = 0;   // count Steam declared in BeginBatch
     int declaredDeletes = 0;   // count Steam declared in BeginBatch
@@ -39,7 +40,7 @@ uint64_t BatchTracker_ActiveId(uint32_t accountId, uint32_t appId);
 
 // Create a new batch for this (account, app) with the given batch ID.
 void BatchTracker_Begin(uint32_t accountId, uint32_t appId, uint64_t batchId, uint64_t assignedCN, uint64_t appBuildId,
-                        int declaredUploads = 0, int declaredDeletes = 0);
+                        int declaredUploads = 0, int declaredDeletes = 0, uint64_t baseCN = 0);
 
 // Record a file upload in the active batch with the uploaded bytes' SHA/size/ts.
 // No-op if no active batch.

@@ -210,9 +210,10 @@ void CaptureAfterPublish(uint32_t accountId, uint32_t appId,
                          const CloudStorage::CloudAppState& published) {
     if (!IsInitialized() || KeepAuto() == 0) return;
     // The state this publish replaced; GC is about to delete its blobs. Usually
-    // already captured by this device; otherwise it is another device's save.
+    // already captured by this device; otherwise it is another device's save. (By its
+    // files: a save of this device that never got there can have the same CN.)
     if (base.cn > 0 && !base.files.empty() && base.cn < published.cn &&
-        !HasSnapshotForCn(accountId, appId, base.cn)) {
+        !HasSnapshotOf(accountId, appId, FilesFromState(base))) {
         auto r = CaptureCloudState(accountId, appId, base, Kind::Cloud, "",
                                    /*allowMissing=*/true, /*skipIfSameAsNewest=*/true);
         if (!r.ok)
@@ -231,8 +232,8 @@ void CaptureAfterPublish(uint32_t accountId, uint32_t appId,
     PruneAuto(accountId, appId, KeepAuto());
 }
 
-void CaptureCommittedOffline(uint32_t accountId, uint32_t appId, const OfflineBatch& batch) {
-    if (!IsInitialized() || KeepAuto() == 0) return;
+bool CaptureCommittedOffline(uint32_t accountId, uint32_t appId, const OfflineBatch& batch) {
+    if (!IsInitialized() || KeepAuto() == 0) return true;
 
     // Start from the newest known full state; the local manifest may be thin.
     FileMap files;
@@ -252,25 +253,34 @@ void CaptureCommittedOffline(uint32_t accountId, uint32_t appId, const OfflineBa
             ref.timestamp = me.timestamp;
             files.emplace(name, std::move(ref));
         }
-    } else {
-        for (const auto& name : batch.deletes) files.erase(name);
-        for (const auto& name : batch.uploads) {
-            if (CloudIntercept::IsReservedBlobFilename(name)) continue;
-            FileRef ref;
-            auto mit = batch.uploadMeta.find(name);
-            if (mit != batch.uploadMeta.end() && mit->second.sha.size() == 20) {
-                ref = mit->second;
-            } else {
-                auto entry = LocalStorage::GetFileEntry(accountId, appId, name);
-                if (!entry) continue;
-                ref.sha = entry->sha;
-                ref.size = entry->rawSize;
-                ref.timestamp = entry->timestamp;
-            }
-            files[name] = std::move(ref);
-        }
     }
-    if (files.empty()) return;
+    // The player may have got other files from another device since: those are cached.
+    // (Files that no list has any more were deleted there.)
+    CloudStorage::CloudAppState known;
+    CloudStorage::PeekLastKnownCloudState(accountId, appId, &known, nullptr);
+    for (auto& [name, ref] : LocalCacheFiles(accountId, appId))
+        if (files.count(name) || known.files.count(name)) files[name] = std::move(ref);
+
+    for (const auto& name : batch.deletes) files.erase(name);
+    for (const auto& name : batch.uploads) {
+        if (CloudIntercept::IsReservedBlobFilename(name)) continue;
+        FileRef ref;
+        auto mit = batch.uploadMeta.find(name);
+        if (mit != batch.uploadMeta.end() && mit->second.sha.size() == 20) {
+            ref = mit->second;
+        } else {
+            auto entry = LocalStorage::GetFileEntry(accountId, appId, name);
+            if (!entry) continue;
+            ref.sha = entry->sha;
+            ref.size = entry->rawSize;
+            ref.timestamp = entry->timestamp;
+        }
+        files[name] = std::move(ref);
+    }
+    // One entry that can't be in a snapshot must not keep the others out.
+    for (auto it = files.begin(); it != files.end();)
+        it = it->second.sha.size() == 20 && IsSafeSaveName(it->first) ? std::next(it) : files.erase(it);
+    if (files.empty()) return true;
 
     CaptureRequest req;
     req.kind = Kind::Auto;
@@ -281,10 +291,15 @@ void CaptureCommittedOffline(uint32_t accountId, uint32_t appId, const OfflineBa
     req.rootTokens = LocalRootTokens(accountId, appId);
     req.allowMissing = true;
     auto r = Capture(accountId, appId, req, CacheThenCloudSource(accountId, appId));
+    if (!r.ok && !r.cannotStore) {
+        req.allowUnreadable = true;   // better than none
+        r = Capture(accountId, appId, req, CacheThenCloudSource(accountId, appId));
+    }
     if (!r.ok)
         LOG("[Snapshots] app %u: offline snapshot of CN %llu failed: %s",
             appId, (unsigned long long)batch.cn, r.error.c_str());
     PruneAuto(accountId, appId, KeepAuto());
+    return !r.cannotStore;
 }
 
 RestoreResult Restore(uint32_t accountId, uint32_t appId, const std::string& id,
@@ -502,6 +517,13 @@ RestoreResult Restore(uint32_t accountId, uint32_t appId, const std::string& id,
         CloudStorage::SaveManifestSnapshot(accountId, appId, r.newCn);
         // An interrupted upload marker would make the next launch serve nothing.
         PendingOpsJournal::RecordUploadBatchEnd(accountId, appId);
+        // Nor may a save that is still waiting for the cloud, or a file held back as
+        // outdated, stand in the way of what was just restored.
+        for (const char* file : {CloudIntercept::kPendingPublishFilename,
+                                 CloudIntercept::kOutdatedCopiesFilename}) {
+            std::error_code ec;
+            fs::remove(FileUtil::Utf8ToPath(LocalStorage::GetAppPath(accountId, appId) + file), ec);
+        }
     }
 
     // The restored state is the newest save now.

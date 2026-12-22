@@ -718,7 +718,8 @@ StateFetchResult FetchCloudStateForServe(uint32_t accountId, uint32_t appId,
 
 bool PublishCloudState(uint32_t accountId, uint32_t appId,
                        const CloudAppState& state, bool lockOnly,
-                       CloudAppState* outPublished) {
+                       CloudAppState* outPublished,
+                       std::optional<uint64_t> mergedOntoCN) {
     InflightSyncScope guard;
     if (!guard) return false;
     if (!g_stateProvider || !g_stateProvider->IsAuthenticated()) {
@@ -749,6 +750,14 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
                 (unsigned long long)verified.cn);
             return false;
         }
+        if (mergedOntoCN && current.status == StateFetchStatus::Ok &&
+            current.state.cn > *mergedOntoCN) {
+            LOG("[AppState] PublishCloudState app %u: REFUSED -- cloud CN moved from %llu to "
+                "%llu while publishing CN=%llu; another device saved", appId,
+                (unsigned long long)*mergedOntoCN, (unsigned long long)current.state.cn,
+                (unsigned long long)verified.cn);
+            return false;
+        }
         // Fail-closed: an inconclusive re-fetch can't prove we won't regress a newer
         // cloud CN. NotFound is genuinely empty (fresh app) so publishing is safe;
         // Timeout/FetchFailed/ParseFailed are not -- refuse so the caller retries.
@@ -767,6 +776,7 @@ bool PublishCloudState(uint32_t accountId, uint32_t appId,
     if (!g_stateProvider->Upload(statePath,
             reinterpret_cast<const uint8_t*>(json.data()), json.size())) {
         LOG("[AppState] PublishCloudState app %u: upload failed", appId);
+        InvalidateServeCache(accountId, appId);   // it can have arrived without an answer
         return false;
     }
 

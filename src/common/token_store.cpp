@@ -16,7 +16,32 @@ namespace {
 
 static ICloudProvider* g_tokenProvider = nullptr;
 static std::string     g_tokenLocalRoot;
-static std::mutex      g_tokenPersistMutex;
+static std::mutex&     g_tokenPersistMutex = *new std::mutex();   // publish threads outlive Steam's exit
+
+static void QueueTokenUpload(uint32_t accountId, uint32_t appId, const char* filename,
+                             const std::string& content) {
+    if (!g_tokenProvider) return;
+    CloudWorkQueue::WorkItem wi;
+    wi.type = CloudWorkQueue::WorkItem::Upload;
+    wi.cloudPath = CloudMetadataPath(accountId, appId, filename);
+    wi.data.assign(content.begin(), content.end());
+    CloudWorkQueue::EnqueueWork(std::move(wi));
+}
+
+static void QueueRootTokens(uint32_t accountId, uint32_t appId,
+                            const std::unordered_set<std::string>& tokens) {
+    std::string content;
+    for (auto& t : tokens) content += t + "\n";
+    QueueTokenUpload(accountId, appId, kRootTokenFilename, content);
+}
+
+static void QueueFileTokens(uint32_t accountId, uint32_t appId,
+                            const std::unordered_map<std::string, std::string>& fileTokens) {
+    std::string content;
+    for (auto& [cleanName, token] : fileTokens)
+        content += cleanName + "\t" + token + "\n";
+    QueueTokenUpload(accountId, appId, kFileTokensFilename, content);
+}
 
 } // namespace
 
@@ -35,15 +60,7 @@ bool SaveRootTokens(uint32_t accountId, uint32_t appId,
     }
     bool localOk = LocalMetadataStore::SaveRootTokens(accountId, appId, tokens);
 
-    if (localOk && g_tokenProvider) {
-        std::string content;
-        for (auto& t : tokens) content += t + "\n";
-        CloudWorkQueue::WorkItem wi;
-        wi.type = CloudWorkQueue::WorkItem::Upload;
-        wi.cloudPath = CloudMetadataPath(accountId, appId, kRootTokenFilename);
-        wi.data.assign(content.begin(), content.end());
-        CloudWorkQueue::EnqueueWork(std::move(wi));
-    }
+    if (localOk) QueueRootTokens(accountId, appId, tokens);
     return localOk;
 }
 
@@ -122,17 +139,16 @@ bool SaveFileTokens(uint32_t accountId, uint32_t appId,
 
     bool localOk = LocalMetadataStore::SaveFileTokens(accountId, appId, filteredTokens, validRootTokens);
 
-    if (localOk && g_tokenProvider) {
-        std::string content;
-        for (auto& [cleanName, token] : filteredTokens)
-            content += cleanName + "\t" + token + "\n";
-        CloudWorkQueue::WorkItem wi;
-        wi.type = CloudWorkQueue::WorkItem::Upload;
-        wi.cloudPath = CloudMetadataPath(accountId, appId, kFileTokensFilename);
-        wi.data.assign(content.begin(), content.end());
-        CloudWorkQueue::EnqueueWork(std::move(wi));
-    }
+    if (localOk) QueueFileTokens(accountId, appId, filteredTokens);
     return localOk;
+}
+
+void UploadTokensAgain(uint32_t accountId, uint32_t appId) {
+    std::lock_guard<std::mutex> persistLock(g_tokenPersistMutex);
+    const auto rootTokens = LocalMetadataStore::LoadRootTokens(accountId, appId);
+    if (!rootTokens.empty()) QueueRootTokens(accountId, appId, rootTokens);
+    const auto fileTokens = LocalMetadataStore::LoadFileTokens(accountId, appId, rootTokens);
+    if (!fileTokens.empty()) QueueFileTokens(accountId, appId, fileTokens);
 }
 
 std::unordered_map<std::string, std::string> LoadFileTokens(uint32_t accountId, uint32_t appId) {

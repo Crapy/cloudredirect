@@ -6,8 +6,10 @@ namespace CloudIntercept {
 namespace {
 
 static std::atomic<uint64_t> g_nextBatchId{1};
-static std::mutex g_uploadBatchMutex;
-static std::unordered_map<uint64_t, UploadBatchState> g_activeUploadBatches;
+// Never destroyed: background fetches look here while Steam exits.
+static std::mutex& g_uploadBatchMutex = *new std::mutex();
+static std::unordered_map<uint64_t, UploadBatchState>& g_activeUploadBatches =
+    *new std::unordered_map<uint64_t, UploadBatchState>();
 
 } // namespace
 
@@ -23,7 +25,7 @@ uint64_t BatchTracker_ActiveId(uint32_t accountId, uint32_t appId) {
 }
 
 void BatchTracker_Begin(uint32_t accountId, uint32_t appId, uint64_t batchId, uint64_t assignedCN, uint64_t appBuildId,
-                        int declaredUploads, int declaredDeletes) {
+                        int declaredUploads, int declaredDeletes, uint64_t baseCN) {
     uint64_t key = MakeAppAccountKey(accountId, appId);
     std::lock_guard<std::mutex> lock(g_uploadBatchMutex);
     if (g_activeUploadBatches.find(key) != g_activeUploadBatches.end()) {
@@ -35,6 +37,7 @@ void BatchTracker_Begin(uint32_t accountId, uint32_t appId, uint64_t batchId, ui
     UploadBatchState state;
     state.batchId = batchId;
     state.assignedCN = assignedCN;
+    state.baseCN = baseCN;
     state.appBuildId = appBuildId;
     state.declaredUploads = declaredUploads;
     state.declaredDeletes = declaredDeletes;

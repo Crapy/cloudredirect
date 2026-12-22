@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -109,9 +110,12 @@ void NoteOwnClientId(uint64_t clientId);
 // lockOnly=true skips blob verify/heal (session-release publish only).
 // outPublished (optional) receives the state actually uploaded, after
 // verify/heal dropped any entry whose blob is not durable.
+// mergedOntoCN (optional): the cloud CN the state was built on. Refuses when the
+// cloud has moved past it since, so another device's save isn't replaced unseen.
 bool PublishCloudState(uint32_t accountId, uint32_t appId,
                        const CloudAppState& state, bool lockOnly = false,
-                       CloudAppState* outPublished = nullptr);
+                       CloudAppState* outPublished = nullptr,
+                       std::optional<uint64_t> mergedOntoCN = std::nullopt);
 
 std::string SerializeState(const CloudAppState& state);
 bool DeserializeState(const std::string& json, CloudAppState& outState);

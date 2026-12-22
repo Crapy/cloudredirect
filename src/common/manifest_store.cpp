@@ -630,15 +630,26 @@ static void PruneOldManifestSnapshots(uint32_t accountId, uint32_t appId,
     std::filesystem::remove(FileUtil::Utf8ToPath(path), ec);
 }
 
+static constexpr uint64_t kSnapshotsKept = 100;
+
 void SaveManifestSnapshot(uint32_t accountId, uint32_t appId, uint64_t cn) {
     Manifest manifest = LoadLocalManifest(accountId, appId);
     std::string json = ManifestToJson(manifest);
     std::string path = ManifestSnapshotFilename(accountId, appId, cn);
     if (FileUtil::AtomicWriteText(path, json)) {
-        PruneOldManifestSnapshots(accountId, appId, cn, 100);
+        PruneOldManifestSnapshots(accountId, appId, cn, kSnapshotsKept);
     } else {
         LOG("[ManifestStore] SaveManifestSnapshot app %u CN=%llu: write failed, skipping prune",
             appId, (unsigned long long)cn);
+    }
+}
+
+void RemoveManifestSnapshots(uint32_t accountId, uint32_t appId, uint64_t from, uint64_t to) {
+    if (to > kSnapshotsKept) from = (std::max)(from, to - kSnapshotsKept);
+    for (uint64_t cn = from; cn <= to; ++cn) {
+        std::error_code ec;
+        std::filesystem::remove(
+            FileUtil::Utf8ToPath(ManifestSnapshotFilename(accountId, appId, cn)), ec);
     }
 }
 
