@@ -664,7 +664,8 @@ if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/tests/save_snapshots_tests.cpp")
         target_link_libraries(failed_upload_recovery_tests PRIVATE
             Shlwapi Advapi32 ws2_32 winhttp Crypt32 Shell32 Ole32 Psapi)
         add_test(NAME failed_upload_recovery_tests COMMAND failed_upload_recovery_tests)
-        set_tests_properties(failed_upload_recovery_tests PROPERTIES TIMEOUT 120)
+        # Thousands of small writes: takes minutes on a machine with a slow disk.
+        set_tests_properties(failed_upload_recovery_tests PROPERTIES TIMEOUT 600)
     endif()
 endif()
 
@@ -749,7 +750,8 @@ if(UNIX AND TARGET CloudRedirect::NativeHttp AND
         target_link_libraries(failed_upload_recovery_tests PRIVATE
             CloudRedirect::NativeHttp pthread dl)
         add_test(NAME failed_upload_recovery_tests COMMAND failed_upload_recovery_tests)
-        set_tests_properties(failed_upload_recovery_tests PROPERTIES TIMEOUT 120)
+        # Thousands of small writes: takes minutes on a machine with a slow disk.
+        set_tests_properties(failed_upload_recovery_tests PROPERTIES TIMEOUT 600)
     endif()
 endif()
 

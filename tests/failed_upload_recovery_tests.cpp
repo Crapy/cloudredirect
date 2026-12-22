@@ -24,6 +24,7 @@
 #include "local_disk_provider.h"
 #include "local_metadata_store.h"
 #include "local_storage.h"
+#include "log.h"
 #include "pending_ops_journal.h"
 #include "save_snapshots.h"
 #include "steam_kv_injector.h"
@@ -80,7 +81,7 @@ struct Cloud : LocalDiskProvider {
     static inline std::atomic<int> stateUploads{0};
     static inline std::atomic<bool> losesAnswer{false};   // the list arrives, but says it didn't
     static inline std::atomic<bool> goesDown{false};      // ... and nothing works after that
-    static inline std::atomic<int> uploadDelayMs{0};      // per save file
+    static inline std::atomic<bool> holdsUploads{false};  // save files wait until it's off
     // Runs just before the Nth read of a published list, counted down from here.
     static inline std::atomic<int> readsUntilInterruption{0};
     static inline std::function<void()> interruption;
@@ -89,7 +90,8 @@ struct Cloud : LocalDiskProvider {
         if (unreachable || refusesUploads) return false;
         if (refuseNext > 0) { --refuseNext; return false; }
         if (path.find("/blobs/") != std::string::npos)
-            std::this_thread::sleep_for(std::chrono::milliseconds(uploadDelayMs));
+            for (int i = 0; holdsUploads && i < 6000; ++i)   // a minute at most
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
         if (path.find("/state.cloudredirect") != std::string::npos) {
             if (refusesState) return false;
             ++stateUploads;
@@ -153,11 +155,23 @@ Files CloudFiles(uint32_t app, uint64_t* cn = nullptr) {
 
 // ── Steam ──────────────────────────────────────────────────────────────────
 
+// Steam waits 10 s for an answer; after that it gets one without the cloud. Here it waits
+// much longer, or a scenario would end up testing that instead on a slow machine. The
+// scenarios about that limit set their own.
+std::chrono::milliseconds g_steamWaits = std::chrono::minutes(5);
+
 template <typename Handler>
 CloudIntercept::RpcResult Call(Handler handler, uint32_t app, const PB::Writer& request) {
     const auto& bytes = request.Data();
-    CloudProviderBudget::Scope steamWaits(std::chrono::milliseconds(4000));   // 10 s in Steam
+    CloudProviderBudget::Scope steamWaits(g_steamWaits);
     return handler(app, PB::Parse(bytes.data(), bytes.size()));
+}
+
+// Whether Steam gets its answer before the time it waits is used up.
+bool AnswersInTime(const std::function<void()>& request) {
+    const auto before = std::chrono::steady_clock::now();
+    request();
+    return std::chrono::steady_clock::now() - before < g_steamWaits * 9 / 10;
 }
 
 class FakeSteam {
@@ -391,7 +405,14 @@ fs::path WaitingList(uint32_t app) {
 }
 bool CommitIsWaiting(uint32_t app) { return fs::exists(WaitingList(app)); }
 void ForgetCachedCopy(uint32_t app, const std::string& name) {
-    CHECK(fs::remove(fs::path(FileUtil::Utf8ToPath(LocalStorage::GetAppPath(kAccount, app))) / name));
+    const auto copy = fs::path(FileUtil::Utf8ToPath(LocalStorage::GetAppPath(kAccount, app))) / name;
+    CHECK(fs::exists(copy));
+    // Windows refuses while a snapshot is being taken of it in the background.
+    for (int i = 0; i < 1000 && fs::exists(copy); ++i) {
+        std::error_code ec;
+        if (!fs::remove(copy, ec)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(!fs::exists(copy));
 }
 // The folder of each save file, for other devices.
 std::string CloudFileTokens(uint32_t app) {
@@ -419,9 +440,9 @@ bool HasUnsentSnapshot(uint32_t app, const std::string& name, const std::string&
     }
     return false;
 }
-// Exactly these files. They are taken in the background: waits a little.
+// Exactly these files. They are taken in the background: waits up to 20 s.
 bool GetsSnapshotOf(uint32_t app, const Files& files) {
-    for (int i = 0; i < 100; ++i) {
+    for (int i = 0; i < 1000; ++i) {
         for (const auto& s : SaveSnapshots::List(kAccount, app))
             if (s.files.size() == files.size() &&
                 std::all_of(files.begin(), files.end(), [&](const auto& f) {
@@ -1125,15 +1146,14 @@ const std::vector<Session>& Sessions() {
         WaitForPublish(21);
     }},
     {"slow cloud: starting the game doesn't wait for it", "deck", [] {
-        // Longer than the check may wait for it, and too long to still ask the cloud after.
-        Cloud::uploadDelayMs = 3300;
+        Cloud::holdsUploads = true;
+        g_steamWaits = std::chrono::seconds(10);
         FakeSteam steam(21);
         steam.Sync();                                // starts sending
-        const auto before = std::chrono::steady_clock::now();
-        steam.SignalLaunch();
-        CHECK(std::chrono::steady_clock::now() - before < std::chrono::milliseconds(1500));
-        CHECK(steam.Sync());
+        CHECK(AnswersInTime([&] { steam.SignalLaunch(); }));
+        CHECK(AnswersInTime([&] { CHECK(steam.Sync()); }));
         CHECK((steam.Game() == Files{{"a", "a2"}}));
+        Cloud::holdsUploads = false;
         WaitForPublish(21);
         CHECK((CloudFiles(21) == Files{{"a", "a2"}}));
     }},
@@ -1439,6 +1459,7 @@ const std::vector<Session>& Sessions() {
         RunDuringThis("pc plays app 32");
         const auto app = CloudStorage::AcquireAppSyncMutex(kAccount, 32);
         std::lock_guard<std::mutex> publishing(*app);
+        g_steamWaits = std::chrono::seconds(1);      // it stays locked
         steam.SignalLaunch();
         CHECK(!steam.operationsAtLaunch.empty());
     }},
@@ -1681,6 +1702,9 @@ int RunSession(size_t index) {
     const Session& session = Sessions()[index];
     g_device = g_tmp / session.device;
     g_cloud = session.cloud;
+#ifdef _WIN32
+    Log::Init(FileUtil::PathToUtf8(g_tmp / "cr.log").c_str());   // elsewhere it goes to stdout
+#endif
     const std::string root = FileUtil::PathToUtf8(g_device / "cr") + "/";
     fs::create_directories(g_device / "cr" / "storage");
     LocalStorage::Init(root + "storage/");
@@ -1782,7 +1806,8 @@ int main(int argc, char** argv) {
                     failures.push_back(Sessions()[i].name);
             if (failures.empty() && only.empty()) continue;
             lock.lock();
-            std::printf("%s\n", ReadAll(folder / "log.txt").c_str());
+            std::printf("%s\n%s\n", ReadAll(folder / "cr.log").c_str(),
+                        ReadAll(folder / "log.txt").c_str());
             for (const auto& f : failures) std::printf("  in session: %s\n", f.c_str());
             failed += static_cast<int>(failures.size());
         }
