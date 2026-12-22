@@ -2,6 +2,7 @@
 // Shared file utilities: atomic writes, path traversal validation.
 
 #include "path_util.h"
+#include "replace_file.h"
 #include <string>
 #include <fstream>
 #include <filesystem>
@@ -211,8 +212,7 @@ inline bool WriteFlushAndRename(const std::filesystem::path& pathFs,
         return false;
     }
 
-    if (!MoveFileExW(tmpPathFs.c_str(), pathFs.c_str(),
-                     MOVEFILE_REPLACE_EXISTING)) {
+    if (!ReplaceFileWhenFree(tmpPathFs, pathFs)) {
         if (lastError) *lastError = GetLastError();
         std::error_code ec;
         std::filesystem::remove(tmpPathFs, ec);

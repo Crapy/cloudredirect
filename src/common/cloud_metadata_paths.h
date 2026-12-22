@@ -70,7 +70,8 @@ inline bool IsInternalMetadataFile(std::string_view cleanName) {
             cleanName == kLegacyDeletedFilename;
 }
 
-// Reserved names: metadata files, `.cloudredirect` segments/suffixes.
+// Reserved names: metadata files, `.cloudredirect` segments/suffixes. Also while such a
+// file is being written, or if that was cut short: "<name>.tmp", "<name>.tmp.<n>.<n>".
 inline bool IsReservedBlobFilename(std::string_view cleanName) {
     if (IsInternalMetadataFile(cleanName)) return true;
 
@@ -86,6 +87,11 @@ inline bool IsReservedBlobFilename(std::string_view cleanName) {
 
         if (segment == kReservedSegment) return true;
         if (segmentEnd == std::string_view::npos) {
+            constexpr std::string_view kTmp = ".tmp";
+            const size_t tmp = segment.rfind(kTmp);
+            if (tmp != std::string_view::npos &&
+                segment.find_first_not_of(".0123456789", tmp + kTmp.size()) == std::string_view::npos)
+                segment = segment.substr(0, tmp);
             return segment.size() > kReservedSegment.size() &&
                    segment.substr(segment.size() - kReservedSegment.size()) == kReservedSegment;
         }

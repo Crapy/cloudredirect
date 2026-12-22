@@ -41,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1677,6 +1678,49 @@ const std::vector<Session>& Sessions() {
         RunDuringThis("pc adds a file on app 39");
         steam.Sync();
         CHECK((steam.Game() == Files{{"a", "a2"}, {"c", "pc"}}));
+    }},
+
+    // 40. Windows refuses to replace a file that something has open, a virus scanner for
+    // example. That mostly takes milliseconds: a note of ours must not be lost over it.
+    {"in use: replaced once it is free", "deck", [] {
+        const fs::path note = g_device / "note";
+        WriteAll(note, "old");
+        std::ifstream scanner(note, std::ios::binary);
+        std::thread closes([&scanner] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            scanner.close();
+        });
+        CHECK(FileUtil::AtomicWriteText(FileUtil::PathToUtf8(note), "new"));
+        closes.join();
+        CHECK(ReadAll(note) == "new");
+    }},
+    {"in use: or else left as it was", "deck", [] {
+        const fs::path note = g_device / "note";
+        std::ifstream scanner(note, std::ios::binary);
+        const bool replaced = FileUtil::AtomicWriteText(FileUtil::PathToUtf8(note), "newer");
+        scanner.close();
+        CHECK(ReadAll(note) == (replaced ? "newer" : "new"));
+        int files = 0;
+        for (const auto& entry : fs::directory_iterator(g_device)) files += entry.is_regular_file();
+        CHECK(files == 1);                           // nothing half-written beside it
+    }},
+
+    // 41. A power cut left files of ours half-written: they are no saves. A game's own
+    // file with such a name is.
+    {"leftovers: uploaded", "deck", [] {
+        FakeSteam steam(41);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"own.tmp", "x"}});
+        WaitForPublish(41);
+        CHECK((CloudFiles(41) == Files{{"a", "a1"}, {"own.tmp", "x"}}));
+    }},
+    {"leftovers: aren't taken for saves", "deck", [] {
+        FakeSteam steam(41);
+        for (const char* name : {"manifest.cloudredirect.tmp", "publish_pending.cloudredirect.tmp.12.3"})
+            WriteAll(WaitingList(41).parent_path() / name, "{");
+        std::set<std::string> saves;
+        for (const auto& file : LocalStorage::GetFileList(kAccount, 41)) saves.insert(file.filename);
+        CHECK((saves == std::set<std::string>{"a", "own.tmp"}));
     }},
     };
     return sessions;

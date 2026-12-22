@@ -1,5 +1,6 @@
 // Windows platform adapter implementation
 #include "platform.h"
+#include "replace_file.h"
 #include <cstring>
 #include <algorithm>
 #include <chrono>
@@ -208,8 +209,7 @@ private:
             return false;
         }
 
-        if (!MoveFileExW(tmpPathFs.c_str(), pathFs.c_str(),
-                         MOVEFILE_REPLACE_EXISTING)) {
+        if (!FileUtil::ReplaceFileWhenFree(tmpPathFs, pathFs)) {
             std::error_code ec;
             std::filesystem::remove(tmpPathFs, ec);
             return false;
