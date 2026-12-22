@@ -105,6 +105,9 @@ private:
     // Creates folderPath and any missing parents. Folders known to exist are
     // remembered so later uploads skip the calls.
     bool EnsureFolder(const std::string& folderPath);
+    // Creates one level (its parent must exist) and remembers it. False sets
+    // result to pCloud's code, or -1 without a usable reply.
+    bool CreateFolder(const std::string& folderPath, int& result);
     // Drops one folder from the known set, or all of them for "".
     void ForgetFolder(const std::string& folderPath);
 

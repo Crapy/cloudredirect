@@ -195,7 +195,28 @@ void PCloudProvider::ForgetFolder(const std::string& folderPath) {
     else m_knownFolders.erase(folderPath);
 }
 
+bool PCloudProvider::CreateFolder(const std::string& folderPath, int& result) {
+    Json::Value reply;
+    result = Call("GET", "createfolderifnotexists", "path=" + UrlEncode(folderPath), &reply);
+    if (result != 0) return false;
+    if (reply["created"].boolean()) LOG("[pCloud] Created folder %s", folderPath.c_str());
+    std::lock_guard<std::mutex> lock(m_foldersMtx);
+    m_knownFolders.insert(folderPath);
+    return true;
+}
+
 bool PCloudProvider::EnsureFolder(const std::string& folderPath) {
+    {
+        std::lock_guard<std::mutex> lock(m_foldersMtx);
+        if (m_knownFolders.count(folderPath)) return true;
+    }
+    // Usually the folder or at least its parent exists, so one call is enough.
+    int result = 0;
+    if (CreateFolder(folderPath, result)) return true;
+    if (result != kParentMissing) {
+        LOG("[pCloud] Could not create folder %s (result %d)", folderPath.c_str(), result);
+        return false;
+    }
     // Create "/a", "/a/b", "/a/b/c" in turn: createfolderifnotexists makes
     // one level and fails (2002) when the parent is missing. Levels known to
     // exist are skipped; if one of them was deleted on pCloud since, the
@@ -212,19 +233,14 @@ bool PCloudProvider::EnsureFolder(const std::string& folderPath) {
                 std::lock_guard<std::mutex> lock(m_foldersMtx);
                 if (m_knownFolders.count(level)) continue;
             }
-            int result = Call("GET", "createfolderifnotexists",
-                              "path=" + UrlEncode(level), nullptr);
+            if (CreateFolder(level, result)) continue;
             if (result == kParentMissing && pass == 0) {
                 ForgetFolder({});
                 recheck = true;
                 break;
             }
-            if (result != 0) {
-                LOG("[pCloud] Could not create folder %s (result %d)", level.c_str(), result);
-                return false;
-            }
-            std::lock_guard<std::mutex> lock(m_foldersMtx);
-            m_knownFolders.insert(level);
+            LOG("[pCloud] Could not create folder %s (result %d)", level.c_str(), result);
+            return false;
         }
         if (!recheck) return true;
     }
@@ -290,30 +306,28 @@ bool PCloudProvider::Upload(const std::string& path, const uint8_t* data, size_t
     std::string dir = full.substr(0, slash);
     std::string name = full.substr(slash + 1);
 
-    // Upload first: the folder usually exists. Create it only when pCloud
-    // says it doesn't, then try once more.
-    bool created = false;
-    int result = UploadFile(dir, name, data, len);
-    if (result == kDirMissing || result == kParentMissing) {
-        ForgetFolder(dir);   // if it was known, it was deleted on pCloud since
+    // Make sure the folder exists before sending the file. pCloud documents an
+    // error (2005) for an upload into a missing folder, but it has also left
+    // such uploads unanswered until they timed out, on every retry (2026-12-22),
+    // so a game's first save never arrived.
+    int result = 0;
+    for (int pass = 0; pass < 2; ++pass) {
         if (!EnsureFolder(dir)) {
             LOG("[PCloudProvider] Upload FAILED %s (could not create %s)", path.c_str(), dir.c_str());
             return false;
         }
-        created = true;
         result = UploadFile(dir, name, data, len);
+        if (result == 0) {
+            LOG("[PCloudProvider] Uploaded %s (%zu bytes)", path.c_str(), len);
+            return true;
+        }
+        // Missing, or no answer at all: the folder may have been deleted on
+        // pCloud since it was last seen, so it is checked again next time.
+        if (result == kDirMissing || result == kParentMissing || result < 0) ForgetFolder(dir);
+        if (result != kDirMissing && result != kParentMissing) break;
     }
-    if (result != 0) {
-        LOG("[PCloudProvider] Upload FAILED %s (result %d)", path.c_str(), result);
-        return false;
-    }
-    {
-        std::lock_guard<std::mutex> lock(m_foldersMtx);
-        m_knownFolders.insert(dir);
-    }
-    LOG("[PCloudProvider] Uploaded %s (%zu bytes%s)", path.c_str(), len,
-        created ? ", created its folder" : "");
-    return true;
+    LOG("[PCloudProvider] Upload FAILED %s (result %d)", path.c_str(), result);
+    return false;
 }
 
 bool PCloudProvider::Download(const std::string& path, std::vector<uint8_t>& outData) {
@@ -334,6 +348,10 @@ bool PCloudProvider::Download(const std::string& path, std::vector<uint8_t>& out
     if (result != 0) {
         LOG("[PCloudProvider] Download: no link for %s (result %d)", path.c_str(), result);
         return false;
+    }
+    {   // So its folder exists: no need to ask before the next upload there.
+        std::lock_guard<std::mutex> lock(m_foldersMtx);
+        m_knownFolders.insert(full.substr(0, full.rfind('/')));
     }
     const std::string& linkPath = link["path"].str();
     const Json::Value& hosts = link["hosts"];
@@ -468,14 +486,19 @@ bool PCloudProvider::ListChecked(const std::string& prefix, std::vector<FileInfo
         LOG("[PCloudProvider] List '%s' failed (result %d)", prefix.c_str(), code);
         return false;
     }
-    {
-        std::lock_guard<std::mutex> lock(m_foldersMtx);
-        m_knownFolders.insert(folder);
-    }
 
     std::vector<FileInfo> files;
     bool complete = true;
     CollectFiles(reply["metadata"]["contents"], "", files, complete, 0);
+    {
+        std::lock_guard<std::mutex> lock(m_foldersMtx);
+        m_knownFolders.insert(folder);
+        for (const auto& f : files) {
+            const size_t slash = f.path.rfind('/');
+            if (slash != std::string::npos)
+                m_knownFolders.insert(folder + "/" + f.path.substr(0, slash));
+        }
+    }
 
     std::string normPrefix = relPrefix;
     if (!normPrefix.empty() && normPrefix.back() != '/') normPrefix += '/';

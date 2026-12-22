@@ -1,6 +1,6 @@
 // pCloud provider against an in-memory fake of the pCloud JSON API:
-//  - uploads create missing folders (one level at a time) only when pCloud
-//    says the folder is missing, and remember them afterwards;
+//  - uploads make sure the folder exists before sending the file (pCloud may
+//    never answer an upload into a missing folder), and remember it afterwards;
 //  - empty files go as a multipart POST (pCloud rejects an empty PUT body);
 //  - downloads follow getfilelink to a pCloud content host only;
 //  - listings, existence checks and deletes read pCloud's "result" codes;
@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <functional>
 #include <map>
@@ -60,6 +61,9 @@ public:
     std::map<std::string, std::string> files;
     std::vector<Call> calls;
     std::vector<std::string> contentHosts{"evil.example.com", "c1.pcloud.com"};
+    // Real pCloud has left uploads into a missing folder unanswered instead of
+    // refusing them with 2005.
+    bool ignoresUploadsToMissingFolders = false;
     TransportOptions options;
     void SetOptions(const TransportOptions& o) override { options = o; }
     // Answers a call instead of the fake account when it returns a value.
@@ -191,7 +195,10 @@ private:
                 name = MultipartField(c.body, "filename");
                 content.clear();
             }
-            if (!folders.count(dir)) return {200, Err(2005)};
+            if (!folders.count(dir)) {
+                if (ignoresUploadsToMissingFolders) return {0, ""};
+                return {200, Err(2005)};
+            }
             std::string path = dir + "/" + name;
             files[path] = content;
             return {200, "{\"result\": 0, \"fileids\": [7], \"metadata\": [" +
@@ -285,9 +292,9 @@ void uploadCreatesMissingFoldersOnce() {
     TestPCloud cloud;
     assert(cloud.Upload("1/2/blobs/a.bin", kData, sizeof(kData)));
     assert(cloud.fake->files.at("/CloudRedirect/1/2/blobs/a.bin") == "save");
-    // Upload tried first, was told the folder is missing, created each level, retried.
-    assert(cloud.fake->Count("uploadfile") == 2);
-    assert(cloud.fake->Count("createfolderifnotexists") == 4);
+    // The folder's parent is missing too, so each level is created; then one upload.
+    assert(cloud.fake->Count("uploadfile") == 1);
+    assert(cloud.fake->Count("createfolderifnotexists") == 5);
     for (const auto& c : cloud.fake->Calls()) {
         assert(c.host == "api.pcloud.com");
         assert(c.auth == "Bearer test-token");
@@ -313,6 +320,34 @@ void uploadCreatesMissingFoldersOnce() {
     assert(cloud.fake->files.count("/CloudRedirect/1/2/remote/save.dat"));
 }
 
+// What every launch does: read the game's state, then write it back with this
+// device's session. The read shows that the folder exists, so nothing asks again.
+void downloadTellsThatTheFolderExists() {
+    TestPCloud cloud;
+    assert(cloud.Upload("1/2/state.json", kData, sizeof(kData)));
+    TestPCloud next;                       // after a restart
+    next.fake->files = cloud.fake->files;
+    next.fake->folders = cloud.fake->folders;
+    std::vector<uint8_t> data;
+    assert(next.Download("1/2/state.json", data));
+    assert(next.Upload("1/2/state.json", kData, sizeof(kData)));
+    assert(next.fake->Count("createfolderifnotexists") == 0);
+}
+
+// The cleanup after each upload lists the game's files: their folders are known then.
+void listingTellsWhichFoldersExist() {
+    TestPCloud cloud;
+    assert(cloud.Upload("1/2/blobs/a.sav/01", kData, sizeof(kData)));
+    TestPCloud next;                       // after a restart
+    next.fake->files = cloud.fake->files;
+    next.fake->folders = cloud.fake->folders;
+    std::vector<ICloudProvider::FileInfo> files;
+    bool complete = false;
+    assert(next.ListChecked("1/2/blobs/", files, &complete) && complete && files.size() == 1);
+    assert(next.Upload("1/2/blobs/a.sav/02", kData, sizeof(kData)));
+    assert(next.fake->Count("createfolderifnotexists") == 0);
+}
+
 void uploadRecreatesFoldersDeletedElsewhere() {
     TestPCloud cloud;
     assert(cloud.Upload("1/2/a.bin", kData, sizeof(kData)));
@@ -330,6 +365,30 @@ void uploadRecreatesFoldersDeletedElsewhere() {
     assert(cloud.Upload("1/2/c.bin", kData, sizeof(kData)));
     assert(cloud.fake->files.count("/CloudRedirect/1/2/c.bin"));
     assert(cloud.fake->Count("uploadfile") == 2);
+}
+
+void uploadNeverWaitsOnMissingFolder() {
+    TestPCloud cloud;
+    cloud.fake->ignoresUploadsToMissingFolders = true;
+    // A game's first save: nothing may be sent before its folder exists.
+    assert(cloud.Upload("1/2/root_token.cloudredirect", kData, sizeof(kData)));
+    assert(cloud.fake->Count("uploadfile") == 1);
+    // Another game of the same account needs one more folder, so one call.
+    cloud.fake->Clear();
+    assert(cloud.Upload("1/3/a.bin", kData, sizeof(kData)));
+    assert(cloud.fake->Count("createfolderifnotexists") == 1);
+    assert(cloud.fake->Count("uploadfile") == 1);
+
+    // A folder deleted on pCloud while it was known: that upload gets no
+    // answer, and the next one creates the folder again.
+    cloud.fake->folders.erase("/CloudRedirect/1/3");
+    cloud.fake->files.clear();
+    {
+        CloudProviderBudget::Scope noRetries(std::chrono::milliseconds(500));
+        assert(!cloud.Upload("1/3/a.bin", kData, sizeof(kData)));
+    }
+    assert(cloud.Upload("1/3/a.bin", kData, sizeof(kData)));
+    assert(cloud.fake->files.count("/CloudRedirect/1/3/a.bin"));
 }
 
 void emptyFileUploadsAsMultipartPost() {
@@ -357,7 +416,7 @@ void failedFolderCreateFailsUpload() {
         return std::nullopt;
     };
     assert(!cloud.Upload("1/2/a.bin", kData, sizeof(kData)));
-    assert(cloud.fake->Count("uploadfile") == 1);   // no retry without the folder
+    assert(cloud.fake->Count("uploadfile") == 0);   // never sent without the folder
 }
 
 void downloadUsesPCloudContentHostOnly() {
@@ -541,7 +600,10 @@ int main() {
     helpers();
     uploadsGetLongerReplyWait();
     uploadCreatesMissingFoldersOnce();
+    downloadTellsThatTheFolderExists();
+    listingTellsWhichFoldersExist();
     uploadRecreatesFoldersDeletedElsewhere();
+    uploadNeverWaitsOnMissingFolder();
     emptyFileUploadsAsMultipartPost();
     failedFolderCreateFailsUpload();
     downloadUsesPCloudContentHostOnly();
