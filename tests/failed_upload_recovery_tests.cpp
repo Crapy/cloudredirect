@@ -1,412 +1,11 @@
 // A save upload the cloud doesn't take must still reach it later, and must never
-// cost the player progress in the meantime.
-//
-// Drives the real Cloud RPC handlers the way Steam does, with a cloud in a temp
-// folder that can refuse uploads. Every Steam session is its own process, so only
-// what is on disk survives, as after a real restart. FakeSteam follows Steam's own
-// client code (builds 1794424036 and 1797451042):
-//  - a file counts as synced once it is handed over; the result of
-//    CompleteAppUploadBatchBlocking is ignored;
-//  - a listed file that differs from the synced version is downloaded over the
-//    local one, unless the local one changed too (a conflict);
-//  - a file listed as deleted is deleted locally;
-//  - a synced file missing from a full (non-delta) list is forgotten: it stays on
-//    disk but no longer syncs.
-#include "rpc_handlers.h"
-#include "app_state.h"
-#include "cloud_intercept.h"
-#include "cloud_provider.h"
-#include "cloud_storage.h"
-#include "cloud_work_queue.h"
-#include "file_util.h"
-#include "http_server.h"
-#include "json.h"
-#include "local_disk_provider.h"
-#include "local_metadata_store.h"
-#include "local_storage.h"
-#include "log.h"
-#include "pending_ops_journal.h"
-#include "save_snapshots.h"
-#include "steam_kv_injector.h"
-
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <filesystem>
-#include <fstream>
-#include <functional>
-#include <map>
-#include <memory>
-#include <mutex>
-#include <set>
-#include <stdexcept>
-#include <string>
-#include <thread>
-#include <utility>
-#include <vector>
-
-namespace SteamKvInjector { std::atomic<uint32_t> maxFiles{0}; }   // files a game may have in the cloud
-
-namespace fs = std::filesystem;
-using Files = std::map<std::string, std::string>;   // name -> content
+// cost the player progress in the meantime. See simulated_steam.h for how this is tested.
+#include "simulated_steam.h"
 
 namespace {
 
-constexpr uint32_t kAccount = 4242;
-constexpr uint64_t kClientId = 77;
-
-int g_failures = 0;
-#define CHECK(cond)                                                        \
-    do {                                                                   \
-        if (!(cond)) {                                                     \
-            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
-            ++g_failures;                                                  \
-        }                                                                  \
-    } while (0)
-
-std::string g_self;    // this program
-fs::path g_tmp;        // shared by a scenario's sessions
-fs::path g_device;     // this device's own folder
-std::string g_cloud;   // the cloud folder this session uses
-
-// ── The cloud ──────────────────────────────────────────────────────────────
-
-struct Cloud : LocalDiskProvider {
-    static inline std::atomic<bool> refusesUploads{false};
-    static inline std::atomic<int> refuseNext{0};        // then accepts again
-    static inline std::atomic<bool> refusesState{false};  // files arrive, the list doesn't
-    static inline std::atomic<bool> unreachable{false};
-    static inline std::atomic<int> stateUploads{0};
-    static inline std::atomic<bool> losesAnswer{false};   // the list arrives, but says it didn't
-    static inline std::atomic<bool> goesDown{false};      // ... and nothing works after that
-    static inline std::atomic<bool> holdsUploads{false};  // save files wait until it's off
-    // Runs just before the Nth read of a published list, counted down from here.
-    static inline std::atomic<int> readsUntilInterruption{0};
-    static inline std::function<void()> interruption;
-
-    bool Upload(const std::string& path, const uint8_t* data, size_t len) override {
-        if (unreachable || refusesUploads) return false;
-        if (refuseNext > 0) { --refuseNext; return false; }
-        if (path.find("/blobs/") != std::string::npos)
-            for (int i = 0; holdsUploads && i < 6000; ++i)   // a minute at most
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        if (path.find("/state.cloudredirect") != std::string::npos) {
-            if (refusesState) return false;
-            ++stateUploads;
-            if (losesAnswer || goesDown) {
-                LocalDiskProvider::Upload(path, data, len);
-                unreachable = goesDown.load();
-                return false;
-            }
-        }
-        return LocalDiskProvider::Upload(path, data, len);
-    }
-    bool Download(const std::string& path, std::vector<uint8_t>& out) override {
-        if (path.find("/state.cloudredirect") != std::string::npos &&
-            readsUntilInterruption > 0 && --readsUntilInterruption == 0) interruption();
-        return !unreachable && LocalDiskProvider::Download(path, out);
-    }
-    ExistsStatus CheckExists(const std::string& path) override {
-        return unreachable ? ExistsStatus::Error : LocalDiskProvider::CheckExists(path);
-    }
-    bool ListChecked(const std::string& prefix, std::vector<FileInfo>& files,
-                     bool* complete) override {
-        return !unreachable && LocalDiskProvider::ListChecked(prefix, files, complete);
-    }
-};
-
-std::string Hex(const std::vector<uint8_t>& sha) {
-    std::string out;
-    char buf[3];
-    for (uint8_t b : sha) { std::snprintf(buf, sizeof(buf), "%02x", b); out += buf; }
-    return out;
-}
-std::string ShaOf(const std::string& s) { return Hex(FileUtil::SHA1(s.data(), s.size())); }
-
-std::string ReadAll(const fs::path& path) {
-    std::ifstream f(path, std::ios::binary);
-    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-}
-void WriteAll(const fs::path& path, const std::string& content) {
-    fs::create_directories(path.parent_path());
-    std::ofstream(path, std::ios::binary) << content;
-}
-
-fs::path CloudBlob(uint32_t app, const std::string& name, const std::string& sha) {
-    return g_tmp / g_cloud / std::to_string(kAccount) / std::to_string(app) / "blobs" / name / sha;
-}
-
-// What another device would get: the published list with each file's content.
-// A listed file whose content isn't there reads as "<missing>".
-Files CloudFiles(uint32_t app, uint64_t* cn = nullptr) {
-    if (cn) *cn = 0;
-    Files out;
-    auto fetched = CloudStorage::FetchCloudState(kAccount, app);
-    if (fetched.status != CloudStorage::StateFetchStatus::Ok) return out;
-    if (cn) *cn = fetched.state.cn;
-    for (const auto& [name, entry] : fetched.state.files) {
-        const fs::path blob = CloudBlob(app, name, Hex(entry.sha));
-        out[name] = fs::exists(blob) ? ReadAll(blob) : "<missing>";
-    }
-    return out;
-}
-
-// ── Steam ──────────────────────────────────────────────────────────────────
-
-// Steam waits 10 s for an answer; after that it gets one without the cloud. Here it waits
-// much longer, or a scenario would end up testing that instead on a slow machine. The
-// scenarios about that limit set their own.
-std::chrono::milliseconds g_steamWaits = std::chrono::minutes(5);
-
-template <typename Handler>
-CloudIntercept::RpcResult Call(Handler handler, uint32_t app, const PB::Writer& request) {
-    const auto& bytes = request.Data();
-    CloudProviderBudget::Scope steamWaits(g_steamWaits);
-    return handler(app, PB::Parse(bytes.data(), bytes.size()));
-}
-
-// Whether Steam gets its answer before the time it waits is used up.
-bool AnswersInTime(const std::function<void()>& request) {
-    const auto before = std::chrono::steady_clock::now();
-    request();
-    return std::chrono::steady_clock::now() - before < g_steamWaits * 9 / 10;
-}
-
-class FakeSteam {
-public:
-    std::function<void()> beforeBatch;      // between the changelist and the upload
-    std::function<void()> beforeComplete;   // between the last file and CompleteBatch
-    // Steam gives up after handing over this many files, and reports the failure.
-    size_t stopsAfter = SIZE_MAX;
-    // Steam reports a failure although it handed over everything.
-    bool reportsFailure = false;
-    bool conflict = false;        // Steam would ask which save to keep
-    bool uploadRefused = false;   // BeginAppUploadBatch failed: files stay pending
-    std::vector<uint32_t> operationsAtLaunch;
-
-    explicit FakeSteam(uint32_t app) : app_(app) {
-        LocalStorage::InitApp(kAccount, app);
-        LocalMetadataStore::InitApp(kAccount, app);
-        const auto saved = Json::Parse(ReadAll(StatePath()));
-        cn_ = static_cast<uint64_t>(saved["cn"].integer());
-        for (const auto& [name, sha] : saved["synced"].objVal) synced_[name] = sha.str();
-    }
-
-    // The save files in the game's folder: what the player actually has.
-    Files Game() const {
-        Files out;
-        std::error_code ec;
-        for (const auto& e : fs::directory_iterator(GameDir(), ec))
-            out[FileUtil::PathToUtf8(e.path().filename())] = ReadAll(e.path());
-        return out;
-    }
-    bool Syncs(const std::string& name) const { return synced_.count(name) > 0; }
-
-    // Steam's check at startup, before a launch and before an exit upload.
-    bool Sync() {
-        PB::Writer request;
-        request.WriteVarint(1, app_);
-        request.WriteVarint(2, cn_);
-        const auto answer = Call(CloudIntercept::HandleGetChangelist, app_, request);
-        if (answer.eresult != CloudIntercept::kEResultOK) return false;
-
-        const auto& bytes = answer.body.Data();
-        const auto fields = PB::Parse(bytes.data(), bytes.size());
-        uint64_t cn = 0;
-        bool full = true;
-        std::map<std::string, std::pair<std::string, bool>> listed;   // name -> sha, deleted
-        for (const auto& f : fields) {
-            if (f.fieldNum == 1) cn = f.varintVal;
-            if (f.fieldNum == 3) full = f.varintVal == 0;
-            if (f.fieldNum != 2) continue;
-            std::string name, sha;
-            bool deleted = false;
-            for (const auto& s : PB::Parse(f.data, f.dataLen)) {
-                if (s.fieldNum == 1) name.assign(reinterpret_cast<const char*>(s.data), s.dataLen);
-                if (s.fieldNum == 2) sha = Hex({s.data, s.data + s.dataLen});
-                if (s.fieldNum == 5) deleted = s.varintVal == 2;
-            }
-            listed[name] = {sha, deleted};
-        }
-        const Files game = Game();
-        for (const auto& [name, file] : listed) {
-            const auto& [sha, deleted] = file;
-            const auto mine = game.find(name);
-            const std::string mySha = mine == game.end() ? "" : ShaOf(mine->second);
-            const auto known = synced_.find(name);
-            const bool changedHere = !mySha.empty() && known != synced_.end() && mySha != known->second;
-            if (deleted) {
-                fs::remove(GameDir() / name);
-                synced_.erase(name);
-            } else if (sha == mySha) {
-                synced_[name] = sha;
-            } else if (known != synced_.end() && known->second == sha) {
-                continue;                      // only changed here: uploaded at exit
-            } else if (changedHere) {
-                conflict = true;
-            } else {
-                WriteAll(GameDir() / name, Download(name, sha));
-                synced_[name] = sha;
-            }
-        }
-        if (full)
-            for (auto it = synced_.begin(); it != synced_.end();)
-                it = listed.count(it->first) ? std::next(it) : synced_.erase(it);
-        cn_ = cn;
-        Remember();
-        return true;
-    }
-
-    void Launch() {
-        SignalLaunch();
-        Sync();
-    }
-
-    void SignalLaunch(uint64_t clientId = kClientId) {
-        PB::Writer request;
-        request.WriteVarint(1, app_);
-        request.WriteVarint(2, clientId);
-        request.WriteString(3, "TEST-DECK");
-        const auto answer = Call(CloudIntercept::HandleLaunchIntent, app_, request);
-        const auto& bytes = answer.body.Data();
-        for (const auto& f : PB::Parse(bytes.data(), bytes.size()))
-            if (f.fieldNum == 1)
-                for (const auto& op : PB::Parse(f.data, f.dataLen))
-                    if (op.fieldNum == 1)
-                        operationsAtLaunch.push_back(static_cast<uint32_t>(op.varintVal));
-    }
-
-    // The game writes and deletes saves and is quit: Steam uploads what changed.
-    // Returns the result of CompleteBatch, which Steam itself ignores.
-    int32_t PlayAndQuit(const Files& writes, const std::vector<std::string>& deletes = {}) {
-        for (const auto& [name, content] : writes) WriteAll(GameDir() / name, content);
-        for (const auto& name : deletes) fs::remove(GameDir() / name);
-        conflict = uploadRefused = false;
-        Sync();
-        if (conflict) return 0;
-
-        Files changed;
-        for (const auto& [name, content] : Game()) {
-            const auto known = synced_.find(name);
-            if (known == synced_.end() || known->second != ShaOf(content)) changed[name] = content;
-        }
-        std::vector<std::string> gone;
-        for (const auto& name : deletes)
-            if (synced_.count(name)) gone.push_back(name);
-        if (changed.empty() && gone.empty()) return 0;
-
-        if (beforeBatch) beforeBatch();
-        PB::Writer begin;
-        begin.WriteVarint(1, app_);
-        for (const auto& [name, content] : changed) begin.WriteString(3, name);
-        for (const auto& name : gone) begin.WriteString(4, name);
-        const auto began = Call(CloudIntercept::HandleBeginBatch, app_, begin);
-        if (began.eresult != CloudIntercept::kEResultOK) { uploadRefused = true; return 0; }
-        uint64_t batchId = 0, assigned = 0;
-        for (const auto& f : PB::Parse(began.body.Data().data(), began.body.Data().size())) {
-            if (f.fieldNum == 1) batchId = f.varintVal;
-            if (f.fieldNum == 4) assigned = f.varintVal;
-        }
-        size_t handedOver = 0;
-        for (const auto& [name, content] : changed) {
-            if (handedOver++ == stopsAfter) break;
-            const auto sha = FileUtil::SHA1(content.data(), content.size());
-            PB::Writer upload;
-            upload.WriteVarint(1, app_);
-            upload.WriteVarint(2, content.size());
-            upload.WriteVarint(3, content.size());
-            upload.WriteBytes(4, sha.data(), sha.size());
-            upload.WriteString(6, name);
-            upload.WriteVarint(7, 1);
-            Call(CloudIntercept::HandleBeginFileUpload, app_, upload);
-            // The PUT to CloudRedirect's local server.
-            LocalStorage::WriteFileNoIncrement(kAccount, app_, name,
-                reinterpret_cast<const uint8_t*>(content.data()), content.size());
-            PB::Writer commit;
-            commit.WriteVarint(1, 1);
-            commit.WriteVarint(2, app_);
-            commit.WriteString(4, name);
-            Call(CloudIntercept::HandleCommitFileUpload, app_, commit);
-            synced_[name] = Hex(sha);                          // handed over = synced
-        }
-        for (const auto& name : gone) {
-            PB::Writer del;
-            del.WriteVarint(1, app_);
-            del.WriteString(2, name);
-            Call(CloudIntercept::HandleDeleteFile, app_, del);
-            synced_.erase(name);
-        }
-        if (beforeComplete) beforeComplete();
-        PB::Writer complete;
-        complete.WriteVarint(1, app_);
-        complete.WriteVarint(2, batchId);
-        const bool allSent = changed.size() <= stopsAfter && !reportsFailure;
-        complete.WriteVarint(3, allSent ? 1 : 2);
-        const auto completed = Call(CloudIntercept::HandleCompleteBatch, app_, complete);
-        if (allSent) cn_ = assigned;
-        Remember();
-        PendingOpsJournal::RecordExitSyncState(kAccount, app_, /*uploadsCompleted=*/allSent,
-                                               /*uploadsRequired=*/true, kClientId);
-        return completed.eresult;
-    }
-
-    // What a player does when cloud sync misbehaves: deletes Steam's records of it.
-    static void DeleteRecords(uint32_t app) {
-        fs::remove(g_device / "steam" / (std::to_string(app) + ".json"));
-    }
-    static void DeleteGameFolder(uint32_t app) {
-        fs::remove_all(g_device / "game" / std::to_string(app));
-    }
-
-private:
-    // A listed file, from CloudRedirect's local server: the cached copy if it is the
-    // promised version, else the cloud's, which it then keeps a copy of.
-    std::string Download(const std::string& name, const std::string& listedSha) const {
-        PB::Writer request;
-        request.WriteVarint(1, app_);
-        request.WriteString(2, name);
-        const auto answer = Call(CloudIntercept::HandleFileDownload, app_, request);
-        std::string sha;
-        for (const auto& f : PB::Parse(answer.body.Data().data(), answer.body.Data().size()))
-            if (f.fieldNum == 4) sha = Hex({f.data, f.data + f.dataLen});
-        CHECK(sha == listedSha);
-        const auto cached = LocalStorage::ReadFile(kAccount, app_, name);
-        if (Hex(FileUtil::SHA1(cached.data(), cached.size())) == sha)
-            return {cached.begin(), cached.end()};
-        const std::string content = ReadAll(CloudBlob(app_, name, sha));
-        CHECK(!content.empty());
-        LocalStorage::WriteFileNoIncrement(kAccount, app_, name,
-            reinterpret_cast<const uint8_t*>(content.data()), content.size());
-        return content;
-    }
-    fs::path StatePath() const { return g_device / "steam" / (std::to_string(app_) + ".json"); }
-    fs::path GameDir() const { return g_device / "game" / std::to_string(app_); }
-    void Remember() const {
-        auto root = Json::Object();
-        root.objVal["cn"] = Json::Number(static_cast<double>(cn_));
-        auto synced = Json::Object();
-        for (const auto& [name, sha] : synced_) synced.objVal[name] = Json::String(sha);
-        root.objVal["synced"] = std::move(synced);
-        WriteAll(StatePath(), Json::Stringify(root));
-    }
-
-    const uint32_t app_;
-    uint64_t cn_ = 0;
-    std::map<std::string, std::string> synced_;   // name -> sha Steam counts as synced
-};
-
-void WaitForPublish(uint32_t app) { CloudStorage::WaitForPendingPublish(kAccount, app); }
-
-fs::path WaitingList(uint32_t app) {
-    return fs::path(FileUtil::Utf8ToPath(LocalStorage::GetAppPath(kAccount, app))) /
-           "publish_pending.cloudredirect";
-}
-bool CommitIsWaiting(uint32_t app) { return fs::exists(WaitingList(app)); }
 void ForgetCachedCopy(uint32_t app, const std::string& name) {
-    const auto copy = fs::path(FileUtil::Utf8ToPath(LocalStorage::GetAppPath(kAccount, app))) / name;
+    const fs::path copy = NoteOf(app, name);
     CHECK(fs::exists(copy));
     // Windows refuses while a snapshot is being taken of it in the background.
     for (int i = 0; i < 1000 && fs::exists(copy); ++i) {
@@ -426,24 +25,9 @@ void ReplaceCachedCopy(uint32_t app, const std::string& name, const std::string&
     CHECK(LocalStorage::WriteFileNoIncrement(kAccount, app, name,
         reinterpret_cast<const uint8_t*>(content.data()), content.size()));
 }
-// Where a snapshot keeps this content. A folder in its place: it can't be kept.
-fs::path SnapshotObject(uint32_t app, const std::string& content) {
-    const std::string sha = ShaOf(content);
-    return g_device / "cr" / "snapshots" / std::to_string(kAccount) / std::to_string(app) /
-           "objects" / sha.substr(0, 2) / sha;
-}
-
-bool HasUnsentSnapshot(uint32_t app, const std::string& name, const std::string& content) {
-    for (const auto& s : SaveSnapshots::List(kAccount, app)) {
-        const auto it = s.files.find(name);
-        if (s.label == "Not uploaded yet" && it != s.files.end() &&
-            Hex(it->second.sha) == ShaOf(content)) return true;
-    }
-    return false;
-}
-// Exactly these files. They are taken in the background: waits up to 20 s.
+// Exactly these files. They are taken in the background: waits up to two minutes.
 bool GetsSnapshotOf(uint32_t app, const Files& files) {
-    for (int i = 0; i < 1000; ++i) {
+    for (int i = 0; i < 6000; ++i) {
         for (const auto& s : SaveSnapshots::List(kAccount, app))
             if (s.files.size() == files.size() &&
                 std::all_of(files.begin(), files.end(), [&](const auto& f) {
@@ -455,10 +39,38 @@ bool GetsSnapshotOf(uint32_t app, const Files& files) {
     return false;
 }
 
+// From now on nothing more can be written.
+void FillTheDisk() {
+    Obstacle full;
+    full.file = "/cr/";
+    full.reading = full.removing = false;
+    PutInTheWay({full});
+}
+// The notes of 2.7.1 don't say which files the cloud has.
+void ForgetWhatIsInTheCloud(uint32_t app) {
+    int changed = 0;
+    for (const auto& entry : fs::directory_iterator(NoteOf(app, ""))) {
+        if (entry.path().filename().string().rfind("manifest.", 0) != 0) continue;
+        std::string text = ReadAll(entry.path());
+        for (size_t at; (at = text.find("\"cloud_cn\"")) != std::string::npos; ++changed)
+            text.replace(at, 10, "\"unknown\"");
+        WriteAll(entry.path(), text);
+    }
+    CHECK(changed > 0);
+}
+
+// Steam asks for the list and ends before it has done anything with it.
+void AskOnly(uint32_t app, uint64_t cn) {
+    LocalStorage::InitApp(kAccount, app);
+    LocalMetadataStore::InitApp(kAccount, app);
+    PB::Writer request;
+    request.WriteVarint(1, app);
+    request.WriteVarint(2, cn);
+    CHECK(Call(CloudIntercept::HandleGetChangelist, app, request).eresult == CloudIntercept::kEResultOK);
+}
+
 // ── Sessions, in order ─────────────────────────────────────────────────────
 
-const char* const kNoCloud = "";
-const char* const kSignedOut = "signed out";
 struct Session {
     std::string name;
     std::string device;
@@ -1030,7 +642,7 @@ const std::vector<Session>& Sessions() {
         steam.beforeComplete = [] { WriteAll(WaitingList(19) / "in-the-way", "x"); };
         CHECK(steam.PlayAndQuit({{"a", "a2"}}) == CloudIntercept::kEResultFail);
         WaitForPublish(19);
-        CHECK(LocalStorage::GetChangeNumber(kAccount, 19) == 0);
+        CHECK(LocalStorage::GetChangeNumber(kAccount, 19) == 1);   // the pc's, not one of its own
         fs::remove_all(WaitingList(19));
     }},
     {"no list: signed out in between", "deck", [] {
@@ -1151,8 +763,9 @@ const std::vector<Session>& Sessions() {
         g_steamWaits = std::chrono::seconds(10);
         FakeSteam steam(21);
         steam.Sync();                                // starts sending
-        CHECK(AnswersInTime([&] { steam.SignalLaunch(); }));
-        CHECK(AnswersInTime([&] { CHECK(steam.Sync()); }));
+        steam.SignalLaunch();
+        CHECK(steam.Sync());
+        CHECK(CloudStorage::IsPublishPending(kAccount, 21));   // answered before that ended
         CHECK((steam.Game() == Files{{"a", "a2"}}));
         Cloud::holdsUploads = false;
         WaitForPublish(21);
@@ -1685,24 +1298,57 @@ const std::vector<Session>& Sessions() {
     {"in use: replaced once it is free", "deck", [] {
         const fs::path note = g_device / "note";
         WriteAll(note, "old");
-        std::ifstream scanner(note, std::ios::binary);
-        std::thread closes([&scanner] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            scanner.close();
-        });
+        static std::ifstream scanner;
+        scanner.open(note, std::ios::binary);
+        FileInUseForTesting() = [](FileOp, const std::string&) {
+            static int attempts = 0;
+            if (++attempts == 3) scanner.close();
+            return false;
+        };
         CHECK(FileUtil::AtomicWriteText(FileUtil::PathToUtf8(note), "new"));
-        closes.join();
+        scanner.close();
         CHECK(ReadAll(note) == "new");
     }},
     {"in use: or else left as it was", "deck", [] {
         const fs::path note = g_device / "note";
         std::ifstream scanner(note, std::ios::binary);
         const bool replaced = FileUtil::AtomicWriteText(FileUtil::PathToUtf8(note), "newer");
+#ifdef _WIN32
+        const DWORD why = GetLastError();
+        CHECK(replaced || why == ERROR_SHARING_VIOLATION || why == ERROR_ACCESS_DENIED);
+#endif
         scanner.close();
         CHECK(ReadAll(note) == (replaced ? "newer" : "new"));
         int files = 0;
         for (const auto& entry : fs::directory_iterator(g_device)) files += entry.is_regular_file();
         CHECK(files == 1);                           // nothing half-written beside it
+    }},
+    {"in use: by two writers and a reader of our own", "deck", [] {
+        FilePatience::MsForTesting() = 1000;         // as in real life
+        const std::string note = FileUtil::PathToUtf8(g_device / "note");
+        const std::string x(20000, 'x'), y(30000, 'y');
+        std::atomic<int> failed{0};
+        std::atomic<bool> done{false};
+        const auto write = [&](const std::string& content) {
+            for (int i = 0; i < 100; ++i) failed += !FileUtil::AtomicWriteText(note, content);
+        };
+        CHECK(FileUtil::AtomicWriteText(note, x));
+        std::thread reader([&] {
+            std::vector<uint8_t> bytes;
+            while (!done)
+                failed += FileUtil::ReadWholeFile(note, bytes) != FileRead::Ok ||
+                          (std::string(bytes.begin(), bytes.end()) != x &&
+                           std::string(bytes.begin(), bytes.end()) != y);
+        });
+        std::thread one(write, x), two(write, y);
+        one.join();
+        two.join();
+        done = true;
+        reader.join();
+        CHECK(failed == 0);
+        int files = 0;
+        for (const auto& entry : fs::directory_iterator(g_device)) files += entry.is_regular_file();
+        CHECK(files == 1);
     }},
 
     // 41. A power cut left files of ours half-written: they are no saves. A game's own
@@ -1722,18 +1368,1990 @@ const std::vector<Session>& Sessions() {
         for (const auto& file : LocalStorage::GetFileList(kAccount, 41)) saves.insert(file.filename);
         CHECK((saves == std::set<std::string>{"a", "own.tmp"}));
     }},
+
+    // Below, something has one of CloudRedirect's files open: a backup or a virus scanner, for
+    // a moment or for as long as Steam runs. That must never cost a save.
+
+    // 42. A save has arrived, but its list can't be removed. That must not make the next ones
+    // look as if they were made on an older cloud state.
+    {"own list: published, but still there", "deck", [] {
+        Obstacle o = InUse(42, "publish_pending.cloudredirect");
+        o.writing = false;
+        PutInTheWay({o});
+        FakeSteam steam(42);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(42);
+        CHECK((CloudFiles(42) == Files{{"a", "a1"}, {"b", "b1"}}));
+        EndHere();                         // not even at the end
+    }},
+    {"own list: a save while signed out", "deck", [] {
+        CHECK(CommitIsWaiting(42));
+        FakeSteam steam(42);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+    }, kSignedOut},
+    {"own list: and another", "deck", [] {
+        FakeSteam steam(42);
+        steam.Launch();
+        steam.PlayAndQuit({{"b", "b2"}});
+    }, kSignedOut},
+    {"own list: both arrive", "deck", [] {
+        FakeSteam steam(42);
+        steam.Launch();
+        WaitForPublish(42);
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b2"}}));
+        CHECK((CloudFiles(42) == Files{{"a", "a2"}, {"b", "b2"}}));
+    }},
+
+    // 43. The list of what is waiting can't be read just when the next save is uploaded: it
+    // must not be replaced by a list without the older ones.
+    {"unread list: uploaded", "deck", [] {
+        FakeSteam steam(43);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}, {"c", "c1"}});
+        WaitForPublish(43);
+    }},
+    {"unread list: a save and a deletion are waiting", "deck", [] {
+        Cloud::refusesUploads = true;
+        FakeSteam steam(43);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}}, {"c"});
+        WaitForPublish(43);
+    }},
+    {"unread list: another save", "deck", [] {
+        Obstacle o = Locked(43, "publish_pending.cloudredirect");
+        o.times = 12;
+        PutInTheWay({o});
+        FakeSteam steam(43);
+        steam.PlayAndQuit({{"b", "b2"}});
+        WaitForPublish(43);
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b2"}}));
+    }},
+    {"unread list: all of it arrives", "deck", [] {
+        FakeSteam steam(43);
+        steam.Launch();
+        steam.PlayAndQuit({});
+        WaitForPublish(43);
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b2"}}));
+        CHECK((CloudFiles(43) == Files{{"a", "a2"}, {"b", "b2"}}));
+    }},
+
+    // 44. Another device's save stands, but the notes about this device's own can't be
+    // changed. It must neither be published later nor get files deleted.
+    {"notes stay: uploaded", "deck", [] {
+        FakeSteam steam(44);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(44);
+    }},
+    {"notes stay: the deck's next save fails", "deck", [] {
+        Cloud::refusesUploads = true;
+        FakeSteam steam(44);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "deck"}, {"only-on-deck", "x"}});
+        WaitForPublish(44);
+    }},
+    {"notes stay: the pc saves", "pc", [] {
+        FakeSteam steam(44);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}});
+        WaitForPublish(44);
+    }},
+    {"notes stay: the deck gets that", "deck", [] {
+        PutInTheWay({InUse(44, "manifest."), InUse(44, "cn."), InUse(44, "outdated_copies.")});
+        FakeSteam steam(44);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "pc"}, {"only-on-deck", "x"}}));
+        CHECK(HasUnsentSnapshot(44, "only-on-deck", "x"));
+        WaitForPublish(44);
+        EndHere();
+    }},
+    {"notes stay: the pc saves again", "pc", [] {
+        FakeSteam steam(44);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc2"}});
+        WaitForPublish(44);
+        CHECK((CloudFiles(44) == Files{{"a", "pc2"}}));
+    }},
+    {"notes stay: nothing is deleted, and nothing dropped is published", "deck", [] {
+        FakeSteam steam(44);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "pc2"}, {"only-on-deck", "x"}}));
+        steam.PlayAndQuit({{"a", "deck2"}}, {"only-on-deck"});
+        WaitForPublish(44);
+        CHECK((CloudFiles(44) == Files{{"a", "deck2"}}));
+    }},
+
+    // 45. Another device's save stands, but part of this device's own can't be read for the
+    // snapshot. Then it isn't given up yet.
+    {"unread save: uploaded", "deck", [] {
+        FakeSteam steam(45);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(45);
+    }},
+    {"unread save: the deck's next save fails", "deck", [] {
+        Cloud::refusesUploads = true;
+        FakeSteam steam(45);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "deck"}, {"b", "deck"}});
+        WaitForPublish(45);
+    }},
+    {"unread save: the pc saves", "pc", [] {
+        FakeSteam steam(45);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}});
+        WaitForPublish(45);
+    }},
+    {"unread save: the deck keeps its own as long as it has no snapshot", "deck", [] {
+        fs::remove_all(g_device / "cr" / "snapshots");   // none was taken before
+        PutInTheWay({Locked(45, "a")});
+        FakeSteam steam(45);
+        steam.Launch();
+        steam.PlayAndQuit({});
+        WaitForPublish(45);
+        CHECK((steam.Game() == Files{{"a", "deck"}, {"b", "deck"}}));
+        CHECK((CloudFiles(45) == Files{{"a", "pc"}}));
+    }},
+    {"unread save: then it is kept as a snapshot", "deck", [] {
+        FakeSteam steam(45);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "pc"}, {"b", "deck"}}));
+        CHECK(HasUnsentSnapshot(45, "a", "deck") && HasUnsentSnapshot(45, "b", "deck"));
+    }},
+
+    // 46. Steam knows nothing of the game any more, and the list of what is waiting can't be
+    // read. Steam must not be offered the cloud's older files then.
+    {"nothing known: uploaded", "deck", [] {
+        FakeSteam steam(46);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(46);
+    }},
+    {"nothing known: the next save fails", "deck", [] {
+        Cloud::refusesUploads = true;
+        FakeSteam steam(46);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(46);
+    }},
+    {"nothing known: no older files", "deck", [] {
+        FakeSteam::DeleteRecords(46);
+        PutInTheWay({Locked(46, "publish_pending.cloudredirect")});
+        FakeSteam steam(46);
+        steam.Launch();
+        steam.PlayAndQuit({});
+        CHECK((steam.Game() == Files{{"a", "a2"}}));
+    }},
+    {"nothing known: it arrives", "deck", [] {
+        FakeSteam steam(46);
+        steam.Launch();
+        WaitForPublish(46);
+        CHECK((steam.Game() == Files{{"a", "a2"}}));
+        CHECK((CloudFiles(46) == Files{{"a", "a2"}}));
+    }},
+
+    // 47. Cut off right after the list was written, and the change number can't be corrected.
+    {"old number: uploaded", "deck", [] {
+        FakeSteam steam(47);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(47);
+    }},
+    {"old number: the next save fails", "deck", [] {
+        Cloud::refusesUploads = true;
+        FakeSteam steam(47);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(47);
+        LocalStorage::SetChangeNumber(kAccount, 47, 1);
+    }},
+    {"old number: still protected", "deck", [] {
+        Cloud::refusesUploads = true;
+        PutInTheWay({InUse(47, "cn.cloudredirect")});
+        FakeSteam steam(47);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "a2"}}));
+        WaitForPublish(47);
+        EndHere();
+    }},
+    {"old number: and once more", "deck", [] {
+        Cloud::refusesUploads = true;
+        PutInTheWay({InUse(47, "cn.cloudredirect")});
+        FakeSteam steam(47);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "a2"}}));
+        WaitForPublish(47);
+        EndHere();
+    }},
+    {"old number: it arrives", "deck", [] {
+        FakeSteam steam(47);
+        steam.Launch();
+        WaitForPublish(47);
+        CHECK((steam.Game() == Files{{"a", "a2"}}));
+        CHECK((CloudFiles(47) == Files{{"a", "a2"}}));
+    }},
+
+    // 48. Files that can't be sent any more, and the list of this device's files can't be read
+    // or written when the next save is uploaded. The older versions still aren't offered.
+    {"unread files: uploaded", "deck", [] {
+        FakeSteam steam(48);
+        steam.Launch();
+        steam.PlayAndQuit({{"b", "b1"}, {"old", "o1"}});
+        WaitForPublish(48);
+    }},
+    {"unread files: the upload fails and the cached copies disappear", "deck", [] {
+        Cloud::refusesUploads = true;
+        FakeSteam steam(48);
+        steam.Launch();
+        steam.PlayAndQuit({{"new", "n1"}, {"old", "o2"}});
+        WaitForPublish(48);
+        ForgetCachedCopy(48, "new");
+        ForgetCachedCopy(48, "old");
+    }},
+    {"unread files: the next save", "deck", [] {
+        PutInTheWay({Locked(48, "manifest.cloudredirect")});
+        FakeSteam steam(48);
+        steam.Launch();
+        steam.PlayAndQuit({{"b", "b2"}});
+        WaitForPublish(48);
+        CHECK((steam.Game() == Files{{"b", "b2"}, {"new", "n1"}, {"old", "o2"}}));
+        EndHere();
+    }},
+    {"unread files: all of them arrive after the next game", "deck", [] {
+        FakeSteam steam(48);
+        steam.Launch();
+        steam.PlayAndQuit({});
+        WaitForPublish(48);
+        steam.Launch();
+        steam.PlayAndQuit({});
+        WaitForPublish(48);
+        CHECK((steam.Game() == Files{{"b", "b2"}, {"new", "n1"}, {"old", "o2"}}));
+        CHECK((CloudFiles(48) == Files{{"b", "b2"}, {"new", "n1"}, {"old", "o2"}}));
+    }},
+
+    // 49. The note about outdated copies in the cloud can't be read, or not removed.
+    {"outdated: uploaded", "deck", [] {
+        FakeSteam steam(49);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(49);
+    }},
+    {"outdated: the next save fails and its cached copy disappears", "deck", [] {
+        Cloud::refusesUploads = true;
+        FakeSteam steam(49);
+        steam.Launch();
+        steam.beforeComplete = [] { WriteAll(WaitingList(49) / "in-the-way", "x"); };
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(49);
+        fs::remove_all(WaitingList(49));
+    }},
+    {"outdated: the note can't be read", "deck", [] {
+        PutInTheWay({Locked(49, "outdated_copies.cloudredirect")});
+        FakeSteam steam(49);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "a2"}}));
+    }},
+    {"outdated: the save arrives, but the note can't be removed", "deck", [] {
+        PutInTheWay({InUse(49, "outdated_copies.cloudredirect")});
+        FakeSteam steam(49);
+        steam.Launch();
+        steam.PlayAndQuit({});
+        WaitForPublish(49);
+        CHECK((CloudFiles(49) == Files{{"a", "a2"}}));
+        EndHere();
+    }},
+    {"outdated: the pc saves what the outdated copy had", "pc", [] {
+        FakeSteam steam(49);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(49);
+    }},
+    {"outdated: the deck gets that", "deck", [] {
+        FakeSteam steam(49);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "a1"}}));
+    }},
+
+    // 50. A save was transferred to CloudRedirect and can't be read back then. It is not an
+    // empty save.
+    {"not empty: uploaded", "deck", [] {
+        FakeSteam steam(50);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(50);
+    }},
+    {"not empty: the next one can't be read back", "deck", [] {
+        FakeSteam steam(50);
+        steam.Launch();
+        PutInTheWay({Locked(50, "a")});
+        steam.PlayAndQuit({{"a", "a2"}, {"b", "b2"}});
+        WaitForPublish(50);
+        PutInTheWay({});
+        CHECK((CloudFiles(50) == Files{{"a", "a1"}, {"b", "b1"}}));   // not half of it either
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b2"}}));
+        CHECK(CommitIsWaiting(50));
+    }},
+    {"not empty: it arrives after the next game", "deck", [] {
+        FakeSteam steam(50);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b2"}}));
+        steam.PlayAndQuit({});
+        WaitForPublish(50);
+        CHECK((CloudFiles(50) == Files{{"a", "a2"}, {"b", "b2"}}));
+    }},
+
+    // 51. The cached copy of a deleted save can't be removed: the save doesn't come back.
+    {"deleted: uploaded", "deck", [] {
+        FakeSteam steam(51);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(51);
+    }},
+    {"deleted: the cached copy stays", "deck", [] {
+        PutInTheWay({InUse(51, "a")});
+        FakeSteam steam(51);
+        steam.Launch();
+        steam.PlayAndQuit({}, {"a"});
+        WaitForPublish(51);
+        CHECK(CloudFiles(51).empty());
+        CHECK(fs::exists(NoteOf(51, "a")));
+    }},
+    {"deleted: it isn't offered without the cloud", "deck", [] {
+        FakeSteam steam(51);
+        steam.Launch();
+        CHECK(steam.Game().empty());
+    }, kSignedOut},
+    {"deleted: nor when the cloud doesn't answer", "deck", [] {
+        Cloud::unreachable = true;
+        FakeSteam steam(51);
+        steam.Launch();
+        CHECK(steam.Game().empty());
+    }},
+    {"deleted: and another save doesn't bring it back", "deck", [] {
+        FakeSteam steam(51);
+        steam.Launch();
+        steam.PlayAndQuit({{"b", "b1"}});
+        WaitForPublish(51);
+        CHECK((CloudFiles(51) == Files{{"b", "b1"}}));
+    }},
+
+    // 52. Each new folder that a game saves to is noted. Steam's thread must not wait for each
+    // of them again.
+    {"many folders: one wait for all", "deck", [] {
+        PutInTheWay({InUse(52, "root_token.cloudredirect")});
+        FakeSteam steam(52);
+        steam.Launch();
+        FilePatience::WaitedForTesting() = 0;
+        const auto before = std::chrono::steady_clock::now();
+        PB::Writer begin;
+        begin.WriteVarint(1, 52);
+        for (int i = 0; i < 40; ++i)
+            begin.WriteString(3, "%Folder" + std::to_string(i) + "%save" + std::to_string(i));
+        Call(CloudIntercept::HandleBeginBatch, 52, begin);
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - before).count();
+        CHECK(FilePatience::WaitedForTesting() <= 1500 + took / 10);
+    }},
+
+    // 53. A game may give its saves names that look like ours or like temporary ones.
+    {"odd names: uploaded", "deck", [] {
+        FakeSteam steam(53);
+        steam.Launch();
+        steam.PlayAndQuit({{"b", "b1"}, {"b.tmp", "t1"}, {"slot.cloudredirect.tmp7", "s1"}});
+        WaitForPublish(53);
+        CHECK((CloudFiles(53) == Files{{"b", "b1"}, {"b.tmp", "t1"}, {"slot.cloudredirect.tmp7", "s1"}}));
+        CHECK(GetsSnapshotOf(53, {{"b", "b1"}, {"b.tmp", "t1"}, {"slot.cloudredirect.tmp7", "s1"}}));
+    }},
+    {"odd names: one is waiting", "deck", [] {
+        Cloud::refusesUploads = true;
+        FakeSteam steam(53);
+        steam.Launch();
+        steam.PlayAndQuit({{"b.tmp", "t2"}});
+        WaitForPublish(53);
+    }},
+    {"odd names: another one is cached again", "deck", [] {
+        Cloud::refusesUploads = true;
+        ForgetCachedCopy(53, "b");
+        FakeSteam::DeleteRecords(53);
+        FakeSteam::DeleteGameFolder(53);
+        FakeSteam steam(53);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"b", "b1"}, {"b.tmp", "t2"}, {"slot.cloudredirect.tmp7", "s1"}}));
+    }},
+    {"odd names: all of them arrive", "pc", [] {
+        FakeSteam steam(53);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"b", "b1"}, {"b.tmp", "t1"}, {"slot.cloudredirect.tmp7", "s1"}}));
+    }},
+    {"odd names: the waiting one too", "deck", [] {
+        FakeSteam steam(53);
+        steam.Launch();
+        WaitForPublish(53);
+        CHECK((CloudFiles(53) == Files{{"b", "b1"}, {"b.tmp", "t2"}, {"slot.cloudredirect.tmp7", "s1"}}));
+    }},
+
+    // 54. A snapshot is restored while something has this device's notes open: they must not
+    // keep the restored save from the game.
+    {"restore: uploaded", "deck", [] {
+        FakeSteam steam(54);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(54);
+        CHECK(GetsSnapshotOf(54, {{"a", "a1"}}));
+    }},
+    {"restore: a newer save can't be sent", "deck", [] {
+        Cloud::refusesUploads = true;
+        FakeSteam steam(54);
+        steam.Launch();
+        steam.beforeComplete = [] { WriteAll(WaitingList(54) / "in-the-way", "x"); };
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(54);
+        fs::remove_all(WaitingList(54));
+        CHECK(fs::exists(NoteOf(54, "outdated_copies.cloudredirect")));
+    }},
+    {"restore: the older one", "deck", [] {
+        LocalStorage::InitApp(kAccount, 54);
+        LocalMetadataStore::InitApp(kAccount, 54);
+        Obstacle o = InUse(54, "outdated_copies.cloudredirect");
+        o.times = 10;                                // longer than the first try takes
+        PutInTheWay({o});
+        std::string id;
+        for (const auto& s : SaveSnapshots::List(kAccount, 54))
+            if (s.files.count("a") && Hex(s.files.at("a").sha) == ShaOf("a1")) id = s.id;
+        const auto restored = SaveSnapshots::Restore(kAccount, 54, id, {});
+        CHECK(restored.ok && restored.warnings.empty());
+        CHECK(!fs::exists(NoteOf(54, "outdated_copies.cloudredirect")));
+    }},
+    {"restore: the game gets it", "deck", [] {
+        FakeSteam steam(54);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "a1"}}));
+    }},
+
+    // 55. The clean-up that follows a publish still runs when the next save is uploaded.
+    {"quick: many saves in a row", "deck", [] {
+        FakeSteam steam(55);
+        steam.Launch();
+        for (int i = 1; i <= 12; ++i)
+            steam.PlayAndQuit({{"a", i % 3 ? "a" + std::to_string(i) : "again"}});
+        WaitForPublish(55);
+        CHECK((CloudFiles(55) == Files{{"a", "again"}}));
+    }},
+    {"quick: the pc gets the last one", "pc", [] {
+        FakeSteam steam(55);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "again"}}));
+    }},
+
+    // 56. A save that was deleted on one device doesn't come back from the other one's cache.
+    {"gone: uploaded", "deck", [] {
+        FakeSteam steam(56);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(56);
+    }},
+    {"gone: deleted on the pc", "pc", [] {
+        FakeSteam steam(56);
+        steam.Launch();
+        steam.PlayAndQuit({}, {"b"});
+        WaitForPublish(56);
+        CHECK((CloudFiles(56) == Files{{"a", "a1"}}));
+    }},
+    {"gone: the deck saves something else", "deck", [] {
+        FakeSteam steam(56);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "a1"}}));
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(56);
+        CHECK((CloudFiles(56) == Files{{"a", "a2"}}));
+    }},
+
+    // 58. The disk is full from one moment on: Steam has handed over a save, but nothing about
+    // that can be written down any more.
+    {"disk full: uploaded", "deck", [] {
+        FakeSteam steam(58);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(58);
+    }},
+    {"disk full: in the middle of an upload", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(58);
+        steam.Launch();
+        steam.beforeComplete = [] {
+            Obstacle full;
+            full.file = "/cr/";
+            full.reading = full.removing = false;
+            PutInTheWay({full});
+        };
+        steam.PlayAndQuit({{"a", "a2"}, {"b", "b2"}});
+        WaitForPublish(58);
+        CHECK(steam.Syncs("b") && !CommitIsWaiting(58));
+        EndHere();
+    }},
+    {"disk full: nobody else has saved, so it goes up now", "deck", [] {
+        FakeSteam steam(58);
+        steam.SignalLaunch();
+        for (uint32_t operation : steam.operationsAtLaunch)      // nothing for Steam to ask about
+            CHECK(operation != static_cast<uint32_t>(PendingOpsJournal::Operation::UploadInProgress) &&
+                  operation != static_cast<uint32_t>(PendingOpsJournal::Operation::UploadPending));
+        steam.Sync();
+        WaitForPublish(58);
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b2"}}));
+        CHECK((CloudFiles(58) == Files{{"a", "a2"}, {"b", "b2"}}));
+    }},
+    {"disk full: once more", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(58);
+        steam.Launch();
+        steam.beforeComplete = [] {
+            Obstacle full;
+            full.file = "/cr/";
+            full.reading = full.removing = false;
+            PutInTheWay({full});
+        };
+        steam.PlayAndQuit({{"a", "a3"}});
+        WaitForPublish(58);
+        EndHere();
+    }},
+    {"disk full: then the pc saves", "pc", [] {
+        FakeSteam steam(58);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}});
+        WaitForPublish(58);
+    }},
+    {"disk full: the deck's is kept as a snapshot", "deck", [] {
+        FakeSteam steam(58);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "pc"}, {"b", "b2"}}));
+        CHECK(HasUnsentSnapshot(58, "a", "a3"));
+    }},
+
+    // 59. The cloud is a folder on a drive that is unplugged while Steam runs: that isn't an
+    // empty cloud.
+    {"unplugged: uploaded", "deck", [] {
+        FakeSteam steam(59);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(59);
+    }},
+    {"unplugged: in the middle of a game", "deck", [] {
+        FakeSteam steam(59);
+        steam.Launch();
+        fs::rename(g_tmp / "cloud", g_tmp / "unplugged");
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(59);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b1"}}));
+        CHECK(steam.Syncs("a") && steam.Syncs("b"));
+        CHECK(!fs::exists(g_tmp / "cloud"));
+        fs::rename(g_tmp / "unplugged", g_tmp / "cloud");
+    }},
+    {"unplugged: the save arrives when it is back", "deck", [] {
+        FakeSteam steam(59);
+        steam.Launch();
+        steam.PlayAndQuit({});
+        WaitForPublish(59);
+        CHECK((CloudFiles(59) == Files{{"a", "a2"}, {"b", "b1"}}));
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b1"}}));
+    }},
+
+    // 57. A game's very first save is published while the game is being started: between
+    // looking for the list and for what versions before it left in the cloud.
+    {"the pc's first save on app 57", "pc", [] {
+        FakeSteam steam(57);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(57);
+    }, "cloud", true},
+    {"first one: started at the same time", "deck", [] {
+        Cloud::beforeNumber = [] { RunDuringThis("the pc's first save on app 57"); };
+        FakeSteam steam(57);
+        steam.SignalLaunch();
+        uint64_t cn = 0;
+        CHECK((CloudFiles(57, &cn) == Files{{"a", "a1"}, {"b", "b1"}}));
+        CHECK(cn == 1);
+        steam.Sync();
+        CHECK((steam.Game() == Files{{"a", "a1"}, {"b", "b1"}}));
+    }},
+
+    // 60. Steam was told of another device's save, but couldn't download it. Its own must not
+    // replace that.
+    {"not received: uploaded", "deck", [] {
+        FakeSteam steam(60);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(60);
+    }},
+    {"not received: the pc saves", "pc", [] {
+        FakeSteam steam(60);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}});
+        WaitForPublish(60);
+    }},
+    {"not received: the deck can't get it", "deck", [] {
+        fs::rename(CloudBlob(60, "a", ShaOf("pc")), g_tmp / "away");
+        FakeSteam steam(60);
+        CHECK(!steam.Sync());
+        CHECK(BeginUploadOf(60, "a") != CloudIntercept::kEResultOK);
+        fs::rename(g_tmp / "away", CloudBlob(60, "a", ShaOf("pc")));
+        CHECK(steam.Sync());                                  // later in the same session
+        CHECK((steam.Game() == Files{{"a", "pc"}}));
+    }},
+
+    // 61. The game goes back to older saves while the clean-up after the last publish is about
+    // to delete just those from the cloud.
+    {"reverted: during the clean-up", "deck", [] {
+        static std::mutex mtx;
+        static std::condition_variable changed;
+        static std::string first;                             // what it deletes first
+        static bool goesOn = false;
+        FakeSteam steam(61);
+        steam.Launch();
+        const Files old{{"a", "a-old"}, {"b", "b-old"}, {"c", "c-old"}, {"d", "d-old"}};
+        steam.PlayAndQuit(old);
+        WaitForPublish(61);
+        Cloud::beforeRemove = [](const std::string& path) {
+            std::unique_lock<std::mutex> lock(mtx);
+            if (!first.empty()) return;
+            first = path;
+            changed.notify_all();
+            changed.wait_for(lock, std::chrono::minutes(1), [] { return goesOn; });
+        };
+        steam.PlayAndQuit({{"a", "a-new"}, {"b", "b-new"}, {"c", "c-new"}, {"d", "d-new"}});
+        std::unique_lock<std::mutex> lock(mtx);
+        CHECK(changed.wait_for(lock, std::chrono::minutes(1), [] { return !first.empty(); }));
+        Files back = old;
+        for (const auto& [name, content] : old)
+            if (first.find("/blobs/" + name + "/") != std::string::npos) back.erase(name);
+        CHECK(back.size() == 3);
+        lock.unlock();
+        steam.PlayAndQuit(back);
+        WaitForPublish(61);
+        lock.lock();
+        goesOn = true;
+        changed.notify_all();
+    }},
+    {"reverted: the pc gets them", "pc", [] {
+        int old = 0;
+        for (const auto& [name, content] : CloudFiles(61)) {
+            CHECK(content != "<missing>");
+            old += content == name + "-old";
+        }
+        CHECK(old == 3);
+        FakeSteam steam(61);
+        CHECK(steam.Sync());
+        CHECK(steam.Game().size() == 4);
+    }},
+
+    // 62. An upload is cut short, and there are cached copies it had nothing to do with: of a
+    // save that was deleted on another device, and an older one that couldn't be replaced.
+    {"not part of it: uploaded", "deck", [] {
+        FakeSteam steam(62);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}, {"c", "c1"}});
+        WaitForPublish(62);
+    }},
+    {"not part of it: the pc deletes one and changes one", "pc", [] {
+        FakeSteam steam(62);
+        steam.Launch();
+        steam.PlayAndQuit({{"c", "c2"}}, {"b"});
+        WaitForPublish(62);
+    }},
+    {"not part of it: the deck saves", "deck", [] {
+        PutInTheWay({InUse(62, "c")});
+        FakeSteam steam(62);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(62);
+        CHECK((CloudFiles(62) == Files{{"a", "a2"}, {"c", "c2"}}));
+        CHECK(ReadAll(NoteOf(62, "b")) == "b1" && ReadAll(NoteOf(62, "c")) == "c1");
+    }},
+    {"not part of it: cut short", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(62);
+        steam.Launch();
+        steam.beforeComplete = FillTheDisk;
+        steam.PlayAndQuit({{"a", "a3"}});
+        WaitForPublish(62);
+        EndHere();
+    }},
+    {"not part of it: only the upload is made up for", "deck", [] {
+        FakeSteam steam(62);
+        steam.Launch();
+        WaitForPublish(62);
+        CHECK((CloudFiles(62) == Files{{"a", "a3"}, {"c", "c2"}}));
+        CHECK((steam.Game() == Files{{"a", "a3"}, {"c", "c2"}}));
+    }},
+
+    // 63. An upload that also deletes saves is cut short. They stay deleted.
+    {"deletes too: uploaded", "deck", [] {
+        FakeSteam steam(63);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}, {"c", "c1"}});
+        WaitForPublish(63);
+    }},
+    {"deletes too: cut short", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(63);
+        steam.Launch();
+        steam.beforeComplete = FillTheDisk;
+        steam.PlayAndQuit({{"a", "a2"}}, {"b"});
+        WaitForPublish(63);
+        EndHere();
+    }},
+    {"deletes too: made up for", "deck", [] {
+        FakeSteam steam(63);
+        steam.Launch();
+        WaitForPublish(63);
+        CHECK((CloudFiles(63) == Files{{"a", "a2"}, {"c", "c1"}}));
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"c", "c1"}}));
+    }},
+    {"deletes too: nothing but a delete, cut short", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(63);
+        steam.Launch();
+        steam.beforeComplete = FillTheDisk;
+        steam.PlayAndQuit({}, {"c"});
+        WaitForPublish(63);
+        EndHere();
+    }},
+    {"deletes too: made up for as well", "deck", [] {
+        FakeSteam steam(63);
+        steam.Launch();
+        WaitForPublish(63);
+        CHECK((CloudFiles(63) == Files{{"a", "a2"}}));
+        CHECK((steam.Game() == Files{{"a", "a2"}}));
+    }},
+
+    // 64. A save has arrived, but the end of its upload can't be noted in the journal. The
+    // next one, made without the cloud, is still the newest.
+    {"no end: uploaded", "deck", [] {
+        FakeSteam steam(64);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(64);
+    }},
+    {"no end: the pc deletes one", "pc", [] {
+        FakeSteam steam(64);
+        steam.Launch();
+        steam.PlayAndQuit({}, {"b"});
+        WaitForPublish(64);
+    }},
+    {"no end: the next save arrives", "deck", [] {
+        FakeSteam steam(64);
+        steam.Launch();
+        steam.beforeComplete = [] { PutInTheWay({InUse(64, "pending_ops.")}); };
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(64);
+        CHECK((CloudFiles(64) == Files{{"a", "a2"}}));
+        EndHere();
+    }},
+    {"no end: one more, signed out", "deck", [] {
+        CHECK(PendingOpsJournal::HasInterruptedUpload(kAccount, 64));
+        FakeSteam steam(64);
+        steam.Launch();
+        CHECK(!PendingOpsJournal::HasInterruptedUpload(kAccount, 64));
+        steam.PlayAndQuit({{"a", "a3"}});
+        WaitForPublish(64);
+    }, kSignedOut},
+    {"no end: that one arrives", "deck", [] {
+        FakeSteam steam(64);
+        steam.Launch();
+        WaitForPublish(64);
+        CHECK((steam.Game() == Files{{"a", "a3"}}));
+        CHECK((CloudFiles(64) == Files{{"a", "a3"}}));
+    }},
+
+    // 65. An upload doesn't start because that can't be noted. Then there was none.
+    {"not started: uploaded", "deck", [] {
+        FakeSteam steam(65);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(65);
+    }},
+    {"not started: refused", "deck", [] {
+        FakeSteam steam(65);
+        steam.Launch();
+        steam.beforeBatch = [] { PutInTheWay({InUse(65, "pending_ops.")}); };
+        steam.PlayAndQuit({{"a", "a2"}});
+        CHECK(steam.uploadRefused);
+        PutInTheWay({});
+        steam.beforeBatch = nullptr;
+        CHECK(!PendingOpsJournal::HasInterruptedUpload(kAccount, 65));
+        steam.PlayAndQuit({});
+        CHECK(!steam.uploadRefused);
+        WaitForPublish(65);
+        CHECK((CloudFiles(65) == Files{{"a", "a2"}}));
+    }},
+
+    // 66. More files than the game may keep in the cloud, and no answer to the publish. What
+    // is there is still this device's own, not another's newer save.
+    {"left out: no answer", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        Cloud::goesDown = true;
+        FakeSteam steam(66);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}, {"c", "c1"}});
+        WaitForPublish(66);
+        CHECK(CommitIsWaiting(66));
+    }},
+    {"left out: the next save, signed out", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        FakeSteam steam(66);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(66);
+    }, kSignedOut},
+    {"left out: that one arrives", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        CHECK((CloudFiles(66) == Files{{"a", "a1"}, {"b", "b1"}}));
+        FakeSteam steam(66);
+        steam.Launch();
+        WaitForPublish(66);
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b1"}, {"c", "c1"}}));
+        CHECK(CloudFiles(66)["a"] == "a2");
+    }},
+    {"left out: arrived, but the list of what is waiting stays", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        FakeSteam steam(66);
+        steam.Launch();
+        steam.beforeComplete = [] {
+            Obstacle o = InUse(66, "publish_pending.");
+            o.writing = false;
+            PutInTheWay({o});
+        };
+        steam.PlayAndQuit({{"a", "a4"}, {"b", "b4"}, {"c", "c4"}});
+        WaitForPublish(66);
+        CHECK(CloudFiles(66)["a"] == "a4");
+        EndHere();
+    }},
+    {"left out: nothing waits", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        uint64_t before = 0, after = 0;
+        CloudFiles(66, &before);
+        FakeSteam steam(66);
+        steam.Launch();
+        WaitForPublish(66);
+        CHECK(!CommitIsWaiting(66));
+        CloudFiles(66, &after);
+        CHECK(after == before && LocalStorage::GetChangeNumber(kAccount, 66) == after);
+        CHECK((steam.Game() == Files{{"a", "a4"}, {"b", "b4"}, {"c", "c4"}}));
+    }},
+
+    // 67. A dropped save: its change number stays on the disk for the whole session, whatever
+    // happens in there. It must not pass for the cloud's afterwards.
+    {"number stays: uploaded", "deck", [] {
+        FakeSteam steam(67);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(67);
+    }},
+    {"number stays: three saves, signed out", "deck", [] {
+        FakeSteam steam(67);
+        steam.Launch();
+        for (const char* save : {"d1", "d2", "d3"}) steam.PlayAndQuit({{"a", save}});
+        WaitForPublish(67);
+    }, kSignedOut},
+    {"number stays: the pc saves", "pc", [] {
+        FakeSteam steam(67);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}});
+        WaitForPublish(67);
+    }},
+    {"number stays: the deck gets that", "deck", [] {
+        PutInTheWay({InUse(67, "cn.cloudredirect")});
+        FakeSteam steam(67);
+        steam.Launch();
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "pc"}}));
+        EndHere();
+    }},
+    {"number stays: the pc saves again", "pc", [] {
+        FakeSteam steam(67);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc2"}});
+        WaitForPublish(67);
+    }},
+    {"number stays: the deck can't replace what it hasn't seen", "deck", [] {
+        FakeSteam steam(67);
+        CHECK(BeginUploadOf(67, "a") != CloudIntercept::kEResultOK);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "pc2"}}));
+    }},
+
+    // 68. A save made without the cloud is about to be sent, but the note that it was tried
+    // can't be written. If there is no answer, nobody would know later whose save that is.
+    {"not tried: uploaded", "deck", [] {
+        FakeSteam steam(68);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(68);
+    }},
+    {"not tried: signed out", "deck", [] {
+        FakeSteam steam(68);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(68);
+    }, kSignedOut},
+    {"not tried: the note can't be written", "deck", [] {
+        Cloud::goesDown = true;
+        PutInTheWay({InUse(68, "publish_pending.")});
+        FakeSteam steam(68);
+        steam.Launch();
+        WaitForPublish(68);
+        EndHere();
+    }},
+    {"not tried: signed out again", "deck", [] {
+        FakeSteam steam(68);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a3"}});
+        WaitForPublish(68);
+    }, kSignedOut},
+    {"not tried: the newest arrives", "deck", [] {
+        FakeSteam steam(68);
+        steam.Launch();
+        WaitForPublish(68);
+        CHECK((steam.Game() == Files{{"a", "a3"}}));
+        CHECK((CloudFiles(68) == Files{{"a", "a3"}}));
+    }},
+
+    // 69. A save that another device deletes after the update from 2.7.1 doesn't come back.
+    {"updated: uploaded before", "deck", [] {
+        FakeSteam steam(69);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(69);
+    }},
+    {"updated: from 2.7.1", "deck", [] { ForgetWhatIsInTheCloud(69); }},
+    {"updated: the pc deletes one", "pc", [] {
+        FakeSteam steam(69);
+        steam.Launch();
+        steam.PlayAndQuit({}, {"b"});
+        WaitForPublish(69);
+    }},
+    {"updated: the deck saves", "deck", [] {
+        FakeSteam steam(69);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(69);
+        CHECK((CloudFiles(69) == Files{{"a", "a2"}}));
+    }},
+
+    // 70. The answer to a publish got lost, and then another device saved. That the cloud has
+    // these files is noted all the same.
+    {"no answer: no answer", "deck", [] {
+        Cloud::goesDown = true;
+        FakeSteam steam(70);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(70);
+    }},
+    {"no answer: the pc saves", "pc", [] {
+        FakeSteam steam(70);
+        steam.Launch();
+        steam.PlayAndQuit({{"c", "c1"}});
+        WaitForPublish(70);
+    }},
+    {"no answer: the deck gets that", "deck", [] {
+        FakeSteam steam(70);
+        steam.Launch();
+        WaitForPublish(70);
+        CHECK(!CommitIsWaiting(70) && steam.Game().size() == 3);
+        const auto manifest = CloudStorage::LoadLocalManifest(kAccount, 70);
+        CHECK(manifest.at("a").cloudCn == 2 && manifest.at("b").cloudCn == 2);
+    }},
+
+    // 71. Steam needs all of the cloud's files, but is ended before it has taken the list.
+    {"list not taken: uploaded", "deck", [] {
+        FakeSteam steam(71);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(71);
+    }},
+    {"list not taken: two saves, signed out", "deck", [] {
+        FakeSteam steam(71);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "d1"}});
+        steam.PlayAndQuit({{"a", "d2"}});
+        WaitForPublish(71);
+    }, kSignedOut},
+    {"list not taken: the pc saves", "pc", [] {
+        FakeSteam steam(71);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}});
+        WaitForPublish(71);
+    }},
+    {"list not taken: the deck's Steam ends", "deck", [] {
+        AskOnly(71, 3);
+        WaitForPublish(71);
+        EndHere();
+    }},
+    {"list not taken: it gets it the next time", "deck", [] {
+        FakeSteam steam(71);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "pc"}, {"b", "b1"}}));
+        steam.Launch();
+        CHECK(!fs::exists(NoteOf(71, "outdated_copies.cloudredirect")));
+    }},
+
+    // 72. Something on this device can't be read when a snapshot is restored: it would be
+    // replaced without having been kept. And a game's own temporary file is kept, too.
+    {"kept first: uploaded", "deck", [] {
+        FakeSteam steam(72);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(72);
+        CHECK(GetsSnapshotOf(72, {{"a", "a1"}}));
+    }},
+    {"kept first: a newer one, signed out", "deck", [] {
+        FakeSteam steam(72);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}, {"own.tmp", "t2"}});
+        WaitForPublish(72);
+    }, kSignedOut},
+    {"kept first: not restored with an unknown change number", "deck", [] {
+        PutInTheWay({Locked(72, "cn.")});
+        const auto all = SaveSnapshots::List(kAccount, 72);
+        CHECK(!all.empty() && !SaveSnapshots::Restore(kAccount, 72, all.front().id, {}).ok);
+    }},
+    {"kept first: not restored over it", "deck", [] {
+        LocalStorage::InitApp(kAccount, 72);
+        LocalMetadataStore::InitApp(kAccount, 72);
+        std::string id;
+        for (const auto& s : SaveSnapshots::List(kAccount, 72))
+            if (s.files.size() == 1 && s.files.count("a") && Hex(s.files.at("a").sha) == ShaOf("a1")) id = s.id;
+        PutInTheWay({Locked(72, "a")});
+        CHECK(!SaveSnapshots::Restore(kAccount, 72, id, {}).ok);
+        PutInTheWay({});
+        CHECK((CloudFiles(72) == Files{{"a", "a1"}}));
+        CHECK(SaveSnapshots::Restore(kAccount, 72, id, {}).ok);
+        CHECK(GetsSnapshotOf(72, {{"a", "a2"}, {"own.tmp", "t2"}}));
+    }},
+
+    // 73. The pc saves while the deck's Steam runs: the deck gets that when the game is started
+    // again, whichever of them the list before was from.
+    {"the pc saves on app 73", "pc", [] {
+        FakeSteam steam(73);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", steam.Game()["a"] + "+"}});
+        WaitForPublish(73);
+    }, "cloud", true},
+    {"meanwhile: twice", "deck", [] {
+        FakeSteam steam(73);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "deck"}, {"b", "b1"}});
+        WaitForPublish(73);
+        for (const char* now : {"deck+", "deck++"}) {
+            RunDuringThis("the pc saves on app 73");
+            steam.Launch();
+            CHECK(steam.Game()["a"] == now);
+        }
+        steam.PlayAndQuit({{"a", "deck2"}});
+        WaitForPublish(73);
+        CHECK((CloudFiles(73) == Files{{"a", "deck2"}, {"b", "b1"}}));
+    }},
+
+    // 74. One save waits, and the upload of the next is cut short. The older one must not be
+    // published first, by itself: it would look like another device's.
+    {"older one: uploaded", "deck", [] {
+        FakeSteam steam(74);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(74);
+    }},
+    {"older one: waits, and the next is cut short", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(74);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(74);
+        steam.beforeComplete = [] { PutInTheWay({InUse(74, "publish_pending.")}); };
+        steam.PlayAndQuit({{"a", "a3"}});
+        WaitForPublish(74);
+        EndHere();
+    }},
+    {"older one: the game is started", "deck", [] {
+        FakeSteam steam(74);
+        steam.Launch();
+        WaitForPublish(74);
+    }},
+    {"older one: the newest is there", "deck", [] {
+        FakeSteam steam(74);
+        steam.Launch();
+        WaitForPublish(74);
+        CHECK((steam.Game() == Files{{"a", "a3"}}));
+        CHECK((CloudFiles(74) == Files{{"a", "a3"}}));
+    }},
+
+    // 75. Which files are left out of the cloud can't be noted, and there is no answer.
+    {"left out unnoted: no answer", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        Cloud::goesDown = true;
+        Obstacle o = InUse(75, "publish_pending.");
+        o.from = 2;
+        PutInTheWay({o});
+        FakeSteam steam(75);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}, {"c", "c1"}});
+        WaitForPublish(75);
+        EndHere();
+    }},
+    {"left out unnoted: the next save, signed out", "deck", [] {
+        FakeSteam steam(75);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(75);
+    }, kSignedOut},
+    {"left out unnoted: that one arrives", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        FakeSteam steam(75);
+        steam.Launch();
+        WaitForPublish(75);
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b1"}, {"c", "c1"}}));
+        CHECK(CloudFiles(75)["a"] == "a2");
+    }},
+
+    // 76. An upload that is cut short has what an earlier save of this device had, which
+    // another device replaced, or deleted, since.
+    {"same again: uploaded", "deck", [] {
+        FakeSteam steam(76);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(76);
+    }},
+    {"same again: the pc changes one and deletes one", "pc", [] {
+        FakeSteam steam(76);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}}, {"b"});
+        WaitForPublish(76);
+    }},
+    {"same again: the deck gets that", "deck", [] {
+        FakeSteam steam(76);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "pc"}}));
+    }},
+    {"same again: the player goes back, signed out", "deck", [] {
+        FakeSteam steam(76);
+        steam.beforeComplete = FillTheDisk;
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        EndHere();
+    }, kSignedOut},
+    {"same again: and that arrives", "deck", [] {
+        FakeSteam steam(76);
+        steam.Launch();
+        WaitForPublish(76);
+        CHECK((steam.Game() == Files{{"a", "a1"}, {"b", "b1"}}));
+        CHECK((CloudFiles(76) == Files{{"a", "a1"}, {"b", "b1"}}));
+    }},
+
+    // 77. Steam asks again in the same session, without having taken the full list it needs.
+    {"asks again: uploaded", "deck", [] {
+        FakeSteam steam(77);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(77);
+    }},
+    {"asks again: two saves, signed out", "deck", [] {
+        FakeSteam steam(77);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "d1"}, {"only-on-deck", "x"}});
+        steam.PlayAndQuit({{"a", "d2"}});
+        WaitForPublish(77);
+    }, kSignedOut},
+    {"asks again: the pc saves", "pc", [] {
+        FakeSteam steam(77);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}});
+        WaitForPublish(77);
+    }},
+    {"asks again: and gets it again", "deck", [] {
+        AskOnly(77, 3);
+        FakeSteam steam(77);
+        CHECK(steam.Sync());
+        CHECK((steam.Game() == Files{{"a", "pc"}, {"only-on-deck", "x"}}));
+        CHECK(!steam.Syncs("only-on-deck"));
+        steam.PlayAndQuit({});
+        WaitForPublish(77);
+        CHECK((CloudFiles(77) == Files{{"a", "pc"}, {"only-on-deck", "x"}}));
+    }},
+
+    // 78. A commit that only deletes: its files don't show whose a list in the cloud is.
+    {"only deletes: uploaded", "deck", [] {
+        FakeSteam steam(78);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}, {"c", "c1"}});
+        WaitForPublish(78);
+    }},
+    {"only deletes: the deck's isn't published", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(78);
+        steam.Launch();
+        steam.PlayAndQuit({}, {"b"});
+        WaitForPublish(78);
+    }},
+    {"only deletes: the deck saves, signed out", "deck", [] {
+        FakeSteam steam(78);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "deck"}});
+        WaitForPublish(78);
+    }, kSignedOut},
+    {"only deletes: the pc deletes the same and saves", "pc", [] {
+        FakeSteam steam(78);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}}, {"b"});
+        WaitForPublish(78);
+    }},
+    {"only deletes: the pc's save stands", "deck", [] {
+        FakeSteam steam(78);
+        steam.Launch();
+        WaitForPublish(78);
+        CHECK((steam.Game() == Files{{"a", "pc"}, {"c", "c1"}}));
+        CHECK((CloudFiles(78) == Files{{"a", "pc"}, {"c", "c1"}}));
+        CHECK(HasUnsentSnapshot(78, "a", "deck"));
+    }},
+    {"only deletes: published without an answer", "deck", [] {
+        Cloud::goesDown = true;
+        FakeSteam steam(78);
+        steam.Launch();
+        steam.PlayAndQuit({}, {"c"});
+        WaitForPublish(78);
+    }},
+    {"only deletes: then a save, signed out", "deck", [] {
+        FakeSteam steam(78);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "deck2"}});
+        WaitForPublish(78);
+    }, kSignedOut},
+    {"only deletes: it was the deck's own", "deck", [] {
+        FakeSteam steam(78);
+        steam.Launch();
+        WaitForPublish(78);
+        CHECK((steam.Game() == Files{{"a", "deck2"}}));
+        CHECK((CloudFiles(78) == Files{{"a", "deck2"}}));
+    }},
+
+    // 79. As 71, but Steam already has the number of the full list it is given.
+    {"same number: uploaded", "deck", [] {
+        FakeSteam steam(79);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(79);
+    }},
+    {"same number: an upload that can't be sent any more", "deck", [] {
+        Cloud::refusesUploads = true;
+        FakeSteam steam(79);
+        steam.Launch();
+        steam.reportsFailure = true;
+        steam.beforeComplete = [] { WriteAll(WaitingList(79) / "in-the-way", "x"); };
+        steam.PlayAndQuit({{"a", "a2"}, {"new", "n1"}});
+        WaitForPublish(79);
+        fs::remove_all(WaitingList(79));
+        ForgetCachedCopy(79, "a");
+        ForgetCachedCopy(79, "new");
+    }},
+    {"same number: Steam ends", "deck", [] {
+        AskOnly(79, 1);
+        EndHere();
+    }},
+    {"same number: the pc saves", "pc", [] {
+        FakeSteam steam(79);
+        steam.Launch();
+        steam.PlayAndQuit({{"b", "b2"}});
+        WaitForPublish(79);
+    }},
+    {"same number: everything arrives after the next game", "deck", [] {
+        FakeSteam steam(79);
+        steam.Launch();
+        steam.PlayAndQuit({});
+        WaitForPublish(79);
+        CHECK((CloudFiles(79) == Files{{"a", "a2"}, {"b", "b2"}, {"new", "n1"}}));
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b2"}, {"new", "n1"}}));
+    }},
+
+    // 80. A delete is cut short, and the cloud isn't known at the next start.
+    {"delete, signed out: uploaded", "deck", [] {
+        FakeSteam steam(80);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(80);
+    }},
+    {"delete, signed out: cut short", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(80);
+        steam.Launch();
+        steam.beforeComplete = [] { PutInTheWay({InUse(80, "publish_pending.")}); };
+        steam.PlayAndQuit({}, {"b"});
+        WaitForPublish(80);
+        EndHere();
+    }},
+    {"delete, signed out: the next start", "deck", [] {
+        FakeSteam steam(80);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "a1"}}));
+    }, kSignedOut},
+    {"delete, signed out: it arrives", "deck", [] {
+        FakeSteam steam(80);
+        steam.Launch();
+        WaitForPublish(80);
+        CHECK((steam.Game() == Files{{"a", "a1"}}));
+        CHECK((CloudFiles(80) == Files{{"a", "a1"}}));
+    }},
+
+    // 81. The Deck goes to sleep, and wakes up, after an upload that couldn't be noted.
+    {"asleep: uploaded", "deck", [] {
+        FakeSteam steam(81);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(81);
+    }},
+    {"asleep: after an upload", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(81);
+        steam.Launch();
+        steam.beforeComplete = FillTheDisk;
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(81);
+        PutInTheWay({});
+        PendingOpsJournal::Entry session;
+        session.clientId = kClientId;
+        PendingOpsJournal::RecordSuspendState(kAccount, 81, session, /*uploadsCompleted=*/true);
+        PendingOpsJournal::RecordResumeState(kAccount, 81, kClientId);
+        EndHere();
+    }},
+    {"asleep: it arrives", "deck", [] {
+        FakeSteam steam(81);
+        steam.Launch();
+        WaitForPublish(81);
+        CHECK((steam.Game() == Files{{"a", "a2"}}));
+        CHECK((CloudFiles(81) == Files{{"a", "a2"}}));
+    }},
+
+    // 82. Steam gives up before it has handed over anything: nothing is waiting then, and least
+    // of all what the cache still has of the save before.
+    {"nothing sent: a save is dropped for another device's", "deck", [] {
+        Cloud::refusesUploads = true;
+        FakeSteam steam(82);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "deck"}, {"b", "old"}});
+        WaitForPublish(82);
+    }},
+    {"nothing sent: the pc saves", "pc", [] {
+        FakeSteam steam(82);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}});
+        WaitForPublish(82);
+    }},
+    {"nothing sent: Steam gives up", "deck", [] {
+        FakeSteam steam(82);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "pc"}, {"b", "old"}}));
+        steam.stopsAfter = 0;
+        steam.PlayAndQuit({{"b", "new"}});
+        WaitForPublish(82);
+    }},
+    {"nothing sent: nothing waits", "deck", [] {
+        FakeSteam steam(82);
+        steam.Launch();
+        WaitForPublish(82);
+        CHECK(!CommitIsWaiting(82));
+        CHECK((steam.Game() == Files{{"a", "pc"}, {"b", "new"}}));
+        steam.PlayAndQuit({});
+        WaitForPublish(82);
+        CHECK((CloudFiles(82) == Files{{"a", "pc"}, {"b", "new"}}));
+    }},
+
+    // 83. The full list that Steam needs is given in the check before an upload. With that it is
+    // taken.
+    {"list and upload: uploaded", "deck", [] {
+        FakeSteam steam(173);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}, {"d", "d1"}});
+        WaitForPublish(173);
+    }},
+    {"list and upload: the deck saves, signed out", "deck", [] {
+        FakeSteam steam(173);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+        steam.PlayAndQuit({{"a", "a3"}});
+        WaitForPublish(173);
+    }, kSignedOut},
+    {"list and upload: the pc saves", "pc", [] {
+        FakeSteam steam(173);
+        steam.Launch();
+        steam.PlayAndQuit({{"c", "c1"}});
+        WaitForPublish(173);
+    }},
+    {"list and upload: the deck is online again at the end of the game", "deck", [] {
+        Cloud::unreachable = true;
+        FakeSteam steam(173);
+        steam.Launch();
+        Cloud::unreachable = false;
+        steam.PlayAndQuit({{"d", "d2"}});
+        WaitForPublish(173);
+        CHECK(!steam.uploadRefused);
+        CHECK(fs::exists(NoteOf(173, "manifest.3.cloudredirect")));
+    }},
+    {"list and upload: the pc deletes one", "pc", [] {
+        FakeSteam steam(173);
+        steam.Launch();
+        steam.PlayAndQuit({}, {"b"});
+        WaitForPublish(173);
+        CHECK(!CloudFiles(173).count("b"));
+    }},
+    {"list and upload: the deck plays", "deck", [] {
+        FakeSteam steam(173);
+        steam.Launch();
+        CHECK(!steam.Game().count("b"));
+        steam.PlayAndQuit({{"a", "a5"}});
+        WaitForPublish(173);
+        CHECK(!CloudFiles(173).count("b"));
+    }},
+
+    // 84. A save whose own upload still waits is deleted, and that is cut short.
+    {"deletes what waits: uploaded", "deck", [] {
+        FakeSteam steam(174);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(174);
+    }},
+    {"deletes what waits: a new one waits", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(174);
+        steam.Launch();
+        steam.PlayAndQuit({{"x", "x1"}});
+        WaitForPublish(174);
+        CHECK(CommitIsWaiting(174));
+    }},
+    {"deletes what waits: deleted, cut short", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(174);
+        steam.Launch();
+        steam.beforeComplete = FillTheDisk;
+        steam.PlayAndQuit({{"a", "a2"}}, {"x"});
+        WaitForPublish(174);
+        std::_Exit(kKilled);
+    }},
+    {"deletes what waits: stays deleted", "deck", [] {
+        FakeSteam steam(174);
+        steam.Launch();
+        WaitForPublish(174);
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b1"}}));
+        CHECK((CloudFiles(174) == Files{{"a", "a2"}, {"b", "b1"}}));
+        CHECK(!CloudFiles(174).count("x"));
+    }},
+
+    // 85. Steam ends before it is noted that a save has arrived, then another device saves while
+    // the journal is in use, and this one goes on signed out.
+    {"ended before noted: uploaded", "deck", [] {
+        FakeSteam steam(175);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(175);
+    }},
+    {"ended before noted: Steam ends before it is noted that the save has arrived", "deck", [] {
+        FakeSteam steam(175);
+        steam.Launch();
+        Obstacle o = InUse(175, "manifest.2.");
+        o.kills = true;
+        PutInTheWay({o});
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(175);
+        CHECK(!"killed");
+    }},
+    {"ended before noted: the pc saves", "pc", [] {
+        FakeSteam steam(175);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b1"}}));
+        steam.PlayAndQuit({{"a", "pc"}});
+        WaitForPublish(175);
+    }},
+    {"ended before noted: the deck gets that, its journal is in use", "deck", [] {
+        PutInTheWay({InUse(175, "pending_ops.")});
+        FakeSteam steam(175);
+        steam.Launch();
+        WaitForPublish(175);
+        CHECK((steam.Game() == Files{{"a", "pc"}, {"b", "b1"}}));
+        std::_Exit(g_failures ? 1 : kKilled);
+    }},
+    {"ended before noted: the deck saves, signed out", "deck", [] {
+        FakeSteam steam(175);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a5"}});
+        WaitForPublish(175);
+    }, kSignedOut},
+    {"ended before noted: the newest arrives", "deck", [] {
+        FakeSteam steam(175);
+        steam.Launch();
+        WaitForPublish(175);
+        CHECK((steam.Game() == Files{{"a", "a5"}, {"b", "b1"}}));
+        CHECK((CloudFiles(175) == Files{{"a", "a5"}, {"b", "b1"}}));
+    }},
+
+    // 86. A commit with nothing but a file that is left out, and then another device saves.
+    {"one too many: uploaded", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        FakeSteam steam(176);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(176);
+    }},
+    {"one too many: one too many, and the list isn't taken", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        Cloud::refusesState = true;
+        FakeSteam steam(176);
+        steam.Launch();
+        steam.PlayAndQuit({{"z", "z1"}});
+        WaitForPublish(176);
+        CHECK(CommitIsWaiting(176));
+    }},
+    {"one too many: the pc saves", "pc", [] {
+        SteamKvInjector::maxFiles = 2;
+        FakeSteam steam(176);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}});
+        WaitForPublish(176);
+    }},
+    {"one too many: the deck saves, signed out", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        FakeSteam steam(176);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a3"}});
+        WaitForPublish(176);
+    }, kSignedOut},
+    {"one too many: the pc's save stands", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        FakeSteam steam(176);
+        steam.Launch();
+        WaitForPublish(176);
+        CHECK(CloudFiles(176)["a"] == "pc");
+        CHECK(steam.Game()["a"] == "pc" || steam.conflict);
+    }},
+
+    // 87. A dropped save is taken back while a file is in use for a moment. By the next time,
+    // Steam has long had the other device's.
+    {"taken back once: uploaded", "deck", [] {
+        FakeSteam steam(177);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(177);
+    }},
+    {"taken back once: the deck saves, signed out", "deck", [] {
+        FakeSteam steam(177);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(177);
+    }, kSignedOut},
+    {"taken back once: the pc saves twice", "pc", [] {
+        FakeSteam steam(177);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc1"}});
+        steam.PlayAndQuit({{"a", "pc2"}});
+        WaitForPublish(177);
+    }},
+    {"taken back once: the deck gets that, a file is in use for a moment", "deck", [] {
+        PutInTheWay({InUse(177, "cn.cloudredirect")});
+        FakeSteam steam(177);
+        CHECK(steam.Sync());
+        PutInTheWay({});
+        WaitForPublish(177);
+        CHECK((steam.Game() == Files{{"a", "pc2"}, {"b", "b1"}}));
+    }},
+    {"taken back once: the deck goes on from there, signed out", "deck", [] {
+        FakeSteam steam(177);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "pc2"}, {"b", "b1"}}));
+        steam.PlayAndQuit({{"a", "a5"}});
+        WaitForPublish(177);
+    }, kSignedOut},
+    {"taken back once: the newest arrives", "deck", [] {
+        FakeSteam steam(177);
+        steam.Launch();
+        WaitForPublish(177);
+        CHECK((steam.Game() == Files{{"a", "a5"}, {"b", "b1"}}));
+        CHECK((CloudFiles(177) == Files{{"a", "a5"}, {"b", "b1"}}));
+    }},
+
+    // 88. The same with another file.
+    {"taken back once, too: uploaded", "deck", [] {
+        FakeSteam steam(180);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(180);
+    }},
+    {"taken back once, too: the deck saves, signed out", "deck", [] {
+        FakeSteam steam(180);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(180);
+    }, kSignedOut},
+    {"taken back once, too: the pc saves twice", "pc", [] {
+        FakeSteam steam(180);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc1"}});
+        steam.PlayAndQuit({{"a", "pc2"}});
+        WaitForPublish(180);
+    }},
+    {"taken back once, too: the deck gets that, a file is in use for a moment", "deck", [] {
+        PutInTheWay({InUse(180, "manifest.cloudredirect")});
+        FakeSteam steam(180);
+        CHECK(steam.Sync());
+        PutInTheWay({});
+        WaitForPublish(180);
+        CHECK((steam.Game() == Files{{"a", "pc2"}, {"b", "b1"}}));
+    }},
+    {"taken back once, too: the deck goes on from there, signed out", "deck", [] {
+        FakeSteam steam(180);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "pc2"}, {"b", "b1"}}));
+        steam.PlayAndQuit({{"a", "a5"}});
+        WaitForPublish(180);
+    }, kSignedOut},
+    {"taken back once, too: the newest arrives", "deck", [] {
+        FakeSteam steam(180);
+        steam.Launch();
+        WaitForPublish(180);
+        CHECK((steam.Game() == Files{{"a", "a5"}, {"b", "b1"}}));
+        CHECK((CloudFiles(180) == Files{{"a", "a5"}, {"b", "b1"}}));
+    }},
+
+    // 89. One save waits, and the list of the next can't be written, but Steam goes on.
+    {"list not written: uploaded", "deck", [] {
+        FakeSteam steam(181);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(181);
+    }},
+    {"list not written: one waits", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(181);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(181);
+        CHECK(CommitIsWaiting(181));
+    }},
+    {"list not written: the next one's list can't be written", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(181);
+        steam.Launch();
+        steam.beforeComplete = [] { PutInTheWay({InUse(181, "publish_pending.")}); };
+        steam.PlayAndQuit({{"a", "a3"}});
+        PutInTheWay({});
+        WaitForPublish(181);
+    }},
+    {"list not written: the cloud works", "deck", [] {
+        FakeSteam steam(181);
+        steam.Launch();
+        WaitForPublish(181);
+        CHECK(steam.Game()["a"] == "a3");
+    }},
+    {"list not written: the next day", "deck", [] {
+        FakeSteam steam(181);
+        steam.Launch();
+        WaitForPublish(181);
+        CHECK(steam.Game()["a"] == "a3");
+        CHECK(CloudFiles(181)["a"] == "a3");
+    }},
+
+    // 90. The same, and Steam ends.
+    {"list not written, and ended: uploaded", "deck", [] {
+        FakeSteam steam(182);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(182);
+    }},
+    {"list not written, and ended: one waits", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(182);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(182);
+        CHECK(CommitIsWaiting(182));
+    }},
+    {"list not written, and ended: the next one's list can't be written", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(182);
+        steam.Launch();
+        steam.beforeComplete = FillTheDisk;
+        steam.PlayAndQuit({{"a", "a3"}});
+        WaitForPublish(182);
+        std::_Exit(kKilled);
+    }},
+    {"list not written, and ended: the cloud works", "deck", [] {
+        FakeSteam steam(182);
+        steam.Launch();
+        WaitForPublish(182);
+        CHECK(steam.Game()["a"] == "a3");
+    }},
+    {"list not written, and ended: the next day", "deck", [] {
+        FakeSteam steam(182);
+        steam.Launch();
+        WaitForPublish(182);
+        CHECK(steam.Game()["a"] == "a3");
+        CHECK(CloudFiles(182)["a"] == "a3");
+    }},
+
+    // 91. As above, but the cloud takes it even later.
+    {"deletes what waits, too: uploaded", "deck", [] {
+        FakeSteam steam(183);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(183);
+    }},
+    {"deletes what waits, too: a new one waits", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(183);
+        steam.Launch();
+        steam.PlayAndQuit({{"x", "x1"}});
+        WaitForPublish(183);
+    }},
+    {"deletes what waits, too: deleted, cut short", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(183);
+        steam.Launch();
+        steam.beforeComplete = FillTheDisk;
+        steam.PlayAndQuit({{"a", "a2"}}, {"x"});
+        WaitForPublish(183);
+        std::_Exit(kKilled);
+    }},
+    {"deletes what waits, too: the cloud still doesn't take it", "deck", [] {
+        Cloud::refusesState = true;
+        FakeSteam steam(183);
+        steam.Launch();
+        WaitForPublish(183);
+    }},
+    {"deletes what waits, too: stays deleted", "deck", [] {
+        FakeSteam steam(183);
+        steam.Launch();
+        WaitForPublish(183);
+        CHECK((CloudFiles(183) == Files{{"a", "a2"}, {"b", "b1"}}));
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b1"}}));
+    }},
+
+    // 92. A file is left out of the cloud, and Steam still has an earlier number.
+    {"left out, not deleted: uploaded", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        FakeSteam steam(187);
+        steam.Launch();
+        steam.PlayAndQuit({{"b", "b1"}, {"c", "c1"}});
+        WaitForPublish(187);
+    }},
+    {"left out, not deleted: one too many", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        FakeSteam steam(187);
+        steam.Launch();
+        steam.reportsFailure = true;
+        steam.PlayAndQuit({{"a", "a1"}, {"c", "c2"}});
+        WaitForPublish(187);
+        CHECK((CloudFiles(187) == Files{{"a", "a1"}, {"b", "b1"}}));
+    }},
+    {"left out, not deleted: the player still has it", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        FakeSteam steam(187);
+        steam.Launch();
+        CHECK(steam.Game()["c"] == "c2");
+    }},
+
+    // 93. As above, but there is only one save.
+    {"one too many, and launched: uploaded", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        FakeSteam steam(188);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(188);
+    }},
+    {"one too many, and launched: one too many, and the list isn't taken", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        Cloud::refusesState = true;
+        FakeSteam steam(188);
+        steam.Launch();
+        steam.PlayAndQuit({{"z", "z1"}});
+        WaitForPublish(188);
+    }},
+    {"one too many, and launched: the pc saves", "pc", [] {
+        SteamKvInjector::maxFiles = 2;
+        FakeSteam steam(188);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}});
+        WaitForPublish(188);
+    }},
+    {"one too many, and launched: the deck launches", "deck", [] {
+        SteamKvInjector::maxFiles = 2;
+        FakeSteam steam(188);
+        steam.Launch();
+        CHECK(steam.Game()["a"] == "pc");
+    }},
+
+    // 94. The disk is full from the middle of an upload on, the game is started again, and then
+    // Steam is.
+    {"full for a while: uploaded", "deck", [] {
+        FakeSteam steam(189);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}, {"b", "b1"}});
+        WaitForPublish(189);
+    }},
+    {"full for a while: the disk is full", "deck", [] {
+        FakeSteam steam(189);
+        steam.Launch();
+        WaitForPublish(189);
+        Obstacle full;
+        full.file = "/storage/" + std::to_string(kAccount) + "/189/";
+        full.reading = full.removing = false;
+        full.from = 2;                               // only the start of the upload can be noted
+        steam.beforeBatch = [full] { PutInTheWay({full}); };
+        steam.PlayAndQuit({{"a", "a2"}, {"b", "b2"}});
+        WaitForPublish(189);
+        steam.beforeBatch = nullptr;
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b2"}}));
+    }},
+    {"full for a while: the next day", "deck", [] {
+        FakeSteam steam(189);
+        steam.Launch();
+        WaitForPublish(189);
+        CHECK((steam.Game() == Files{{"a", "a2"}, {"b", "b2"}}) || steam.conflict);
+    }},
+
+    // 95. A save from another device was changed here, but that couldn't be uploaded yet. Signed
+    // out, nothing must make Steam forget this file: it would take the cloud's version later.
+    {"not forgotten: the pc saves", "pc", [] {
+        FakeSteam steam(95);
+        steam.Launch();
+        steam.PlayAndQuit({{"b", "pc"}});
+        WaitForPublish(95);
+    }},
+    {"not forgotten: the deck saves something else", "deck", [] {
+        FakeSteam steam(95);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "deck"}});
+        WaitForPublish(95);
+    }},
+    {"not forgotten: and changes the pc's, but can't sync", "deck", [] {
+        PutInTheWay({Locked(95, "root_token.")});
+        FakeSteam steam(95);
+        steam.uploadsWithoutList = false;
+        steam.PlayAndQuit({{"b", "newer"}});
+        EndHere();
+    }},
+    {"not forgotten: signed out", "deck", [] {
+        FakeSteam steam(95);
+        steam.Launch();
+        CHECK(steam.Syncs("a") && steam.Syncs("b"));
+    }, kSignedOut},
+    {"not forgotten: it arrives", "deck", [] {
+        FakeSteam steam(95);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "deck"}, {"b", "newer"}}));
+        steam.PlayAndQuit({});
+        WaitForPublish(95);
+        CHECK((CloudFiles(95) == Files{{"a", "deck"}, {"b", "newer"}}));
+    }},
+
+    // 96. This device's save is dropped for another's that has the same number. Then the
+    // player goes on signed out: that is based on the other device's.
+    {"same number twice: the deck's isn't sent", "deck", [] {
+        Cloud::refusesUploads = true;
+        FakeSteam steam(96);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "deck"}});
+        WaitForPublish(96);
+    }},
+    {"same number twice: the pc saves", "pc", [] {
+        FakeSteam steam(96);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}});
+        WaitForPublish(96);
+    }},
+    {"same number twice: the deck gets that", "deck", [] {
+        FakeSteam steam(96);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "pc"}}));
+    }},
+    {"same number twice: and goes on, signed out", "deck", [] {
+        FakeSteam steam(96);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "deck2"}});
+        WaitForPublish(96);
+    }, kSignedOut},
+    {"same number twice: that arrives", "deck", [] {
+        FakeSteam steam(96);
+        steam.Launch();
+        WaitForPublish(96);
+        CHECK((steam.Game() == Files{{"a", "deck2"}}));
+        CHECK((CloudFiles(96) == Files{{"a", "deck2"}}));
+    }},
+
+    // 97. An upload failed, its list can't be written for as long as Steam runs, and another
+    // device saves. The player's save isn't replaced before there is a snapshot of it.
+    {"the pc saves on app 97", "pc", [] {
+        FakeSteam steam(97);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "pc"}});
+        WaitForPublish(97);
+    }, "cloud", true},
+    {"no snapshot yet: not replaced", "deck", [] {
+        FakeSteam steam(97);
+        steam.Launch();
+        steam.reportsFailure = true;
+        steam.beforeComplete = [] {
+            PutInTheWay({InUse(97, "publish_pending.")});
+            Cloud::refusesUploads = true;
+        };
+        steam.PlayAndQuit({{"a", "deck"}});
+        WaitForPublish(97);
+        Cloud::refusesUploads = false;
+        RunDuringThis("the pc saves on app 97");
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "deck"}}));
+        EndHere();
+    }},
+    {"no snapshot yet: then it is replaced", "deck", [] {
+        FakeSteam steam(97);
+        steam.Launch();
+        CHECK((steam.Game() == Files{{"a", "pc"}}));
+        CHECK(HasUnsentSnapshot(97, "a", "deck"));
+    }},
+
+    // 98. A save arrives, but its change number can't be written down, and Steam doesn't have it
+    // either. The next save, made signed out, is based on that all the same.
+    {"number not saved: uploaded", "deck", [] {
+        FakeSteam steam(98);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a1"}});
+        WaitForPublish(98);
+    }},
+    {"number not saved: the next one arrives", "deck", [] {
+        FakeSteam steam(98);
+        steam.Launch();
+        PutInTheWay({InUse(98, "cn.cloudredirect")});
+        steam.reportsFailure = true;
+        steam.PlayAndQuit({{"a", "a2"}});
+        WaitForPublish(98);
+        CHECK((CloudFiles(98) == Files{{"a", "a2"}}));
+        EndHere();
+    }},
+    {"number not saved: signed out", "deck", [] {
+        FakeSteam steam(98);
+        steam.Launch();
+        steam.PlayAndQuit({{"a", "a3"}});
+        WaitForPublish(98);
+    }, kSignedOut},
+    {"number not saved: the newest arrives", "deck", [] {
+        FakeSteam steam(98);
+        steam.Launch();
+        WaitForPublish(98);
+        CHECK((steam.Game() == Files{{"a", "a3"}}));
+        CHECK((CloudFiles(98) == Files{{"a", "a3"}}));
+    }},
     };
     return sessions;
 }
 
 int StartSession(const fs::path& folder, size_t index, const fs::path& log = {}) {
-    std::string command = "\"" + g_self + "\" --session \"" + FileUtil::PathToUtf8(folder) +
-                          "\" " + std::to_string(index);
-    if (!log.empty()) command += " >> \"" + FileUtil::PathToUtf8(log) + "\" 2>&1";
-#ifdef _WIN32
-    command = "\"" + command + "\"";   // cmd.exe strips the outer pair
-#endif
-    return std::system(command.c_str());
+    return RunAgain("--session \"" + FileUtil::PathToUtf8(folder) + "\" " + std::to_string(index), log);
 }
 
 void RunDuringThis(const std::string& name) {
@@ -1744,74 +3362,10 @@ void RunDuringThis(const std::string& name) {
 
 int RunSession(size_t index) {
     const Session& session = Sessions()[index];
-    g_device = g_tmp / session.device;
-    g_cloud = session.cloud;
-#ifdef _WIN32
-    Log::Init(FileUtil::PathToUtf8(g_tmp / "cr.log").c_str());   // elsewhere it goes to stdout
-#endif
-    const std::string root = FileUtil::PathToUtf8(g_device / "cr") + "/";
-    fs::create_directories(g_device / "cr" / "storage");
-    LocalStorage::Init(root + "storage/");
-    LocalMetadataStore::Init(root + "storage/");
-    PendingOpsJournal::Init(root + "storage/");
-    CloudWorkQueue::SetRetryBackoffUnitMs(1);
-    CloudIntercept::SetPublishTimingForTesting(1, 0);
-    std::unique_ptr<ICloudProvider> cloud;
-    if (g_cloud != kNoCloud && g_cloud != kSignedOut) {
-        cloud = std::make_unique<Cloud>();
-        CHECK(cloud->Init(FileUtil::PathToUtf8(g_tmp / g_cloud)));
-    }
-    CloudStorage::Init(root, std::move(cloud));
-    CloudStorage::SetSignedOut(g_cloud == kSignedOut);
-    CloudWorkQueue::SilenceErrorDialogsForTesting();
-    SaveSnapshots::Init(root, 30);
-    CloudIntercept::InstallCatchUpPublishOnFetch();
-    session.run();
-    CloudStorage::Shutdown();
-    return g_failures ? 1 : 0;
+    return RunSteamSession(session.device, session.cloud, session.run);
 }
 
 } // namespace
-
-// ── What the handlers use from the platform layer ──────────────────────────
-
-namespace CloudIntercept {
-uint32_t GetAccountId() { return kAccount; }
-#ifdef _WIN32
-const std::string& GetSteamPath() { static const std::string none; return none; }
-#else
-std::string GetSteamPath() { return {}; }
-#endif
-bool IsNamespaceApp(uint32_t) { return true; }
-std::vector<uint32_t> GetNamespaceApps() { return {}; }
-}
-#ifndef _WIN32
-extern "C" void CR_SetCrashContext(const char*, const char*, uint32_t) {}
-#endif
-namespace HttpServer {   // uploads land in the same folder LocalStorage reads
-uint16_t GetPort() { return 1; }
-bool HasBlob(uint32_t account, uint32_t app, const std::string& name) {
-    return LocalStorage::GetFileEntry(account, app, name).has_value();
-}
-uint64_t GetBlobSize(uint32_t account, uint32_t app, const std::string& name) {
-    return LocalStorage::ReadFile(account, app, name).size();
-}
-std::vector<uint8_t> ReadBlob(uint32_t account, uint32_t app, const std::string& name) {
-    return LocalStorage::ReadFile(account, app, name);
-}
-bool DeleteBlob(uint32_t, uint32_t, const std::string&) { return true; }
-}
-namespace SteamKvInjector {
-bool IsReady() { return false; }
-bool ReadAppQuota(uint32_t, uint64_t& bytes, uint32_t& files) {
-    bytes = 1 << 30;
-    files = maxFiles;
-    return maxFiles > 0;
-}
-bool InjectAppQuota(uint32_t, uint64_t, uint32_t) { return false; }
-bool EnsureMaxNumFilesFloor(uint32_t, uint32_t, uint64_t) { return false; }
-bool InjectSaveFiles(uint32_t, const std::vector<SaveFileRule>&) { return false; }
-}
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1820,10 +3374,7 @@ int main(int argc, char** argv) {
         g_tmp = FileUtil::Utf8ToPath(argv[2]);
         return RunSession(static_cast<size_t>(std::atoi(argv[3])));
     }
-    g_tmp = fs::temp_directory_path() /
-            ("cr-failed-upload-" + std::to_string(
-                std::chrono::steady_clock::now().time_since_epoch().count()));
-    fs::create_directories(g_tmp);
+    g_tmp = NewTemporaryFolder("cr-failed-upload");
     // One scenario only, with its log: failed_upload_recovery_tests "same session"
     const std::string only = argc == 2 ? argv[1] : "";
     // Scenarios share nothing and run side by side; a scenario's sessions run in order.
@@ -1846,7 +3397,7 @@ int main(int argc, char** argv) {
             fs::create_directories(folder);
             std::vector<std::string> failures;
             for (size_t i : sessions)
-                if (StartSession(folder, i, folder / "log.txt") != 0)
+                if (!EndedWell(StartSession(folder, i, folder / "log.txt")))
                     failures.push_back(Sessions()[i].name);
             if (failures.empty() && only.empty()) continue;
             lock.lock();

@@ -2,11 +2,12 @@
 #include "cloud_metadata_paths.h"
 #include "file_util.h"
 #include "log.h"
+#include "notes.h"
 
 #include <ctime>
 #include <filesystem>
-#include <fstream>
 #include <shared_mutex>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <unordered_map>
@@ -88,7 +89,7 @@ bool SaveRootTokens(uint32_t accountId, uint32_t appId, const std::unordered_set
     for (auto& t : tokens) {
         content += t + "\n";
     }
-    if (FileUtil::AtomicWriteText(path, content)) {
+    if (Notes::Save(path, content)) {
         LOG("SaveRootTokens: persisted %zu tokens for app %u", tokens.size(), appId);
         RemoveLegacyMetadataIfPresent(appDir + kLegacyRootTokenFilename,
                                       kLegacyRootTokenFilename, appId);
@@ -101,6 +102,13 @@ bool SaveRootTokens(uint32_t accountId, uint32_t appId, const std::unordered_set
 
 std::unordered_set<std::string> LoadRootTokens(uint32_t accountId, uint32_t appId) {
     std::unordered_set<std::string> tokens;
+    ReadRootTokens(accountId, appId, tokens);
+    return tokens;
+}
+
+FileRead ReadRootTokens(uint32_t accountId, uint32_t appId, std::unordered_set<std::string>& tokens) {
+    tokens.clear();
+    FileRead read;
     bool needsRewrite = false;
     bool fromLegacy = false;
 
@@ -111,12 +119,14 @@ std::unordered_set<std::string> LoadRootTokens(uint32_t accountId, uint32_t appI
         std::string path = appPath + kRootTokenFilename;
         std::string legacyPath = appPath + kLegacyRootTokenFilename;
 
-        std::ifstream f(FileUtil::Utf8ToPath(path));
-        if (!f) {
-            f.open(FileUtil::Utf8ToPath(legacyPath));
-            if (f) fromLegacy = true;
+        std::string content;
+        read = Notes::Load(path, content);
+        if (read == FileRead::Missing) {
+            read = Notes::Load(legacyPath, content);
+            fromLegacy = read == FileRead::Ok;
         }
-        if (f) {
+        if (read == FileRead::Ok) {
+            std::istringstream f(content);
             std::string line;
             while (std::getline(f, line)) {
                 std::string original = line;
@@ -128,7 +138,6 @@ std::unordered_set<std::string> LoadRootTokens(uint32_t accountId, uint32_t appI
                     tokens.insert(line);
                 }
             }
-            f.close();
             if (!tokens.empty()) {
                 LOG("LoadRootTokens: loaded %zu tokens from %s for app %u",
                     tokens.size(), fromLegacy ? "legacy path" : "disk", appId);
@@ -147,7 +156,7 @@ std::unordered_set<std::string> LoadRootTokens(uint32_t accountId, uint32_t appI
         (void)SaveRootTokens(accountId, appId, tokens);
     }
 
-    return tokens;
+    return read;
 }
 
 bool SaveFileTokens(uint32_t accountId, uint32_t appId,
@@ -186,7 +195,7 @@ bool SaveFileTokens(uint32_t accountId, uint32_t appId,
     for (auto& [cleanName, token] : toSave) {
         content += cleanName + "\t" + token + "\n";
     }
-    if (FileUtil::AtomicWriteText(path, content)) {
+    if (Notes::Save(path, content)) {
         LOG("SaveFileTokens: persisted %zu entries for app %u", toSave.size(), appId);
         RemoveLegacyMetadataIfPresent(appDir + kLegacyFileTokensFilename,
                                       kLegacyFileTokensFilename, appId);
@@ -199,6 +208,15 @@ bool SaveFileTokens(uint32_t accountId, uint32_t appId,
 
 std::unordered_map<std::string, std::string> LoadFileTokens(uint32_t accountId, uint32_t appId,
                                                             const std::unordered_set<std::string>& validRootTokens) {
+    std::unordered_map<std::string, std::string> tokens;
+    ReadFileTokens(accountId, appId, tokens, validRootTokens);
+    return tokens;
+}
+
+FileRead ReadFileTokens(uint32_t accountId, uint32_t appId,
+                        std::unordered_map<std::string, std::string>& tokens,
+                        const std::unordered_set<std::string>& validRootTokens) {
+    tokens.clear();
     std::shared_lock<std::shared_mutex> lock(g_metadataMutex);
     std::string appPath = GetAppPathInternal(accountId, appId);
     std::string path = appPath + kFileTokensFilename;
@@ -206,12 +224,14 @@ std::unordered_map<std::string, std::string> LoadFileTokens(uint32_t accountId, 
     std::unordered_map<std::string, std::string> result;
     bool fromLegacy = false;
 
-    std::ifstream f(FileUtil::Utf8ToPath(path));
-    if (!f) {
-        f.open(FileUtil::Utf8ToPath(legacyPath));
-        if (f) fromLegacy = true;
+    std::string content;
+    FileRead read = Notes::Load(path, content);
+    if (read == FileRead::Missing) {
+        read = Notes::Load(legacyPath, content);
+        fromLegacy = read == FileRead::Ok;
     }
-    if (f) {
+    if (read == FileRead::Ok) {
+        std::istringstream f(content);
         std::string line;
         while (std::getline(f, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
@@ -225,7 +245,6 @@ std::unordered_map<std::string, std::string> LoadFileTokens(uint32_t accountId, 
                 result[cleanName] = token;
             }
         }
-        f.close();
         if (!result.empty()) {
             LOG("LoadFileTokens: loaded %zu entries from %s for app %u",
                 result.size(), fromLegacy ? "legacy path" : "disk", appId);
@@ -248,15 +267,22 @@ std::unordered_map<std::string, std::string> LoadFileTokens(uint32_t accountId, 
     }
 
     // Filter against valid root tokens and metadata files.
-    if (validRootTokens.empty()) return result;
-    std::unordered_map<std::string, std::string> filtered;
-    filtered.reserve(result.size());
+    if (validRootTokens.empty()) {
+        tokens = std::move(result);
+        return read;
+    }
+    tokens.reserve(result.size());
     for (auto& [cleanName, token] : result) {
         if (token.empty() || validRootTokens.count(token) || CloudIntercept::IsInternalMetadataFile(cleanName)) {
-            filtered[cleanName] = token;
+            tokens[cleanName] = token;
         }
     }
-    return filtered;
+    return read;
+}
+
+bool AreTokensReadable(uint32_t accountId, uint32_t appId) {
+    const std::string folder = GetAppPathInternal(accountId, appId);
+    return Notes::IsKnown(folder + kRootTokenFilename) && Notes::IsKnown(folder + kFileTokensFilename);
 }
 
 } // namespace LocalMetadataStore

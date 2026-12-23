@@ -3,12 +3,14 @@
 #include "file_util.h"
 #include "json.h"
 #include "log.h"
+#include "notes.h"
 
 #include <algorithm>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <optional>
 
 namespace PendingOpsJournal {
@@ -16,6 +18,7 @@ namespace {
 
 std::string g_root;
 std::mutex g_mutex;
+std::set<std::pair<uint32_t, uint32_t>> g_keptUploads;   // account, app
 
 std::string WithTrailingSep(std::string path) {
     if (path.empty()) return path;
@@ -31,6 +34,12 @@ std::string PendingPath(uint32_t accountId, uint32_t appId) {
     return g_root + std::to_string(accountId) + "/" + std::to_string(appId) + "/pending_ops.cloudredirect";
 }
 
+Json::Value NamesToJson(const std::vector<std::string>& names) {
+    Json::Value out = Json::Array();
+    for (const auto& name : names) out.arrVal.push_back(Json::String(name));
+    return out;
+}
+
 Json::Value EntryToJson(const Entry& entry) {
     Json::Value obj = Json::Object();
     obj.objVal["operation"] = Json::Number(static_cast<double>(static_cast<uint32_t>(entry.operation)));
@@ -39,6 +48,12 @@ Json::Value EntryToJson(const Entry& entry) {
     obj.objVal["time_last_updated"] = Json::Number(static_cast<double>(entry.timeLastUpdated));
     obj.objVal["os_type"] = Json::Number(static_cast<double>(entry.osType));
     obj.objVal["device_type"] = Json::Number(static_cast<double>(entry.deviceType));
+    if (entry.cn != 0) {
+        obj.objVal["cn"] = Json::Number(static_cast<double>(entry.cn));
+        obj.objVal["base_cn"] = Json::Number(static_cast<double>(entry.baseCn));
+        obj.objVal["uploads"] = NamesToJson(entry.uploads);
+        obj.objVal["deletes"] = NamesToJson(entry.deletes);
+    }
     return obj;
 }
 
@@ -57,6 +72,10 @@ Entry EntryFromJson(const Json::Value& value) {
     if (value.has("time_last_updated")) entry.timeLastUpdated = static_cast<uint32_t>(value["time_last_updated"].integer());
     if (value.has("os_type")) entry.osType = static_cast<uint32_t>(value["os_type"].integer());
     if (value.has("device_type")) entry.deviceType = static_cast<uint32_t>(value["device_type"].integer());
+    if (value.has("base_cn")) entry.baseCn = static_cast<uint64_t>(value["base_cn"].integer());
+    for (const auto& name : value["uploads"].arrVal) entry.uploads.push_back(name.str());
+    for (const auto& name : value["deletes"].arrVal) entry.deletes.push_back(name.str());
+    if (value.has("cn")) entry.cn = static_cast<uint64_t>(value["cn"].integer());
     return entry;
 }
 
@@ -81,34 +100,37 @@ Json::Value BuildRootValue(const std::vector<Entry>& entries,
     return root;
 }
 
-std::vector<Entry> LoadEntriesUnlocked(uint32_t accountId, uint32_t appId,
-                                       std::optional<Entry>* currentSession = nullptr) {
-    std::ifstream in(FileUtil::Utf8ToPath(PendingPath(accountId, appId)), std::ios::binary);
-    if (!in) return {};
+// False when the journal can't be read now: nothing may be derived from it then, and least
+// of all may it be overwritten.
+bool LoadEntriesUnlocked(uint32_t accountId, uint32_t appId, std::vector<Entry>& out,
+                         std::optional<Entry>* currentSession = nullptr) {
+    out.clear();
+    std::string json;
+    const FileRead read = Notes::Load(PendingPath(accountId, appId), json);
+    if (read != FileRead::Ok) return read == FileRead::Missing;
 
-    std::string json((std::istreambuf_iterator<char>(in)), {});
     auto parsed = Json::Parse(json);
-    if (parsed.type != Json::Type::Object) return {};
+    if (parsed.type != Json::Type::Object) return true;
     if (currentSession && parsed.has("current_session")) {
         *currentSession = EntryFromJson(parsed["current_session"]);
     }
-    if (!parsed.has("pending_remote_operations")) return {};
+    if (!parsed.has("pending_remote_operations")) return true;
     const auto& arr = parsed["pending_remote_operations"];
-    if (arr.type != Json::Type::Array) return {};
+    if (arr.type != Json::Type::Array) return true;
 
-    std::vector<Entry> out;
     for (const auto& item : arr.arrVal) out.push_back(EntryFromJson(item));
-    return out;
+    return true;
+}
+
+void LeftAlone(const char* what, uint32_t appId) {
+    LOG("[Journal] %s app %u: the journal can't be read now; leaving it as it is", what, appId);
 }
 
 bool SaveStateUnlocked(uint32_t accountId, uint32_t appId,
                        const std::vector<Entry>& entries,
-                       const std::optional<Entry>& currentSession) {
-    if (entries.empty() && !currentSession.has_value()) {
-        std::error_code ec;
-        std::filesystem::remove(FileUtil::Utf8ToPath(PendingPath(accountId, appId)), ec);
-        return true;
-    }
+                       const std::optional<Entry>& currentSession, bool orKeep = false) {
+    if (entries.empty() && !currentSession.has_value())
+        return Notes::Remove(PendingPath(accountId, appId));
 
     std::string path = PendingPath(accountId, appId);
     std::error_code ec;
@@ -118,8 +140,8 @@ bool SaveStateUnlocked(uint32_t accountId, uint32_t appId,
             path.c_str(), ec.message().c_str());
         return false;
     }
-    return FileUtil::AtomicWriteText(path,
-        Json::Stringify(BuildRootValue(entries, currentSession)));
+    const std::string json = Json::Stringify(BuildRootValue(entries, currentSession));
+    return orKeep ? Notes::SaveOrKeep(path, json) : Notes::Save(path, json);
 }
 
 void ReplaceOrAppendOperation(std::vector<Entry>& entries, const Entry& entry) {
@@ -175,7 +197,11 @@ std::vector<Entry> RecordLaunchIntent(uint32_t accountId, uint32_t appId,
                                       bool ignorePendingOperations) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::optional<Entry> previousSession;
-    auto entries = LoadEntriesUnlocked(accountId, appId, &previousSession);
+    std::vector<Entry> entries;
+    if (!LoadEntriesUnlocked(accountId, appId, entries, &previousSession)) {
+        LeftAlone("RecordLaunchIntent", appId);
+        return {};
+    }
 
     std::vector<Entry> returnedPending;
     if (previousSession.has_value() &&
@@ -185,7 +211,11 @@ std::vector<Entry> RecordLaunchIntent(uint32_t accountId, uint32_t appId,
     std::vector<Entry> persistedPending;
     persistedPending.reserve(entries.size());
     for (const auto& entry : entries) {
-        if (IsRemotePendingOperation(entry.operation)) {
+        if (IsUploadOperation(entry.operation) && entry.cn != 0) {
+            // This device's own: nothing for Steam to ask about, and the next changelist still
+            // has to find out what became of it.
+            persistedPending.push_back(entry);
+        } else if (IsRemotePendingOperation(entry.operation)) {
             if (!ignorePendingOperations) {
                 returnedPending.push_back(entry);
                 persistedPending.push_back(entry);
@@ -201,14 +231,32 @@ std::vector<Entry> RecordLaunchIntent(uint32_t accountId, uint32_t appId,
     return returnedPending;
 }
 
-void RecordUploadBatchStart(uint32_t accountId, uint32_t appId) {
+bool RecordUploadBatchStart(uint32_t accountId, uint32_t appId, uint64_t baseCn, uint64_t cn,
+                            std::vector<std::string> uploads, std::vector<std::string> deletes) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::optional<Entry> currentSession;
-    auto entries = LoadEntriesUnlocked(accountId, appId, &currentSession);
+    std::vector<Entry> entries;
+    if (!LoadEntriesUnlocked(accountId, appId, entries, &currentSession)) {
+        LeftAlone("RecordUploadBatchStart", appId);
+        return false;
+    }
     if (!currentSession.has_value()) {
         currentSession = Entry{};
         LOG("[Journal] WARNING: RecordUploadBatchStart app %u with no current session -- synthesizing",
             appId);
+    }
+
+    // Steam starts again after an upload that was cut short: what it has handed over by then
+    // still counts.
+    for (const auto& entry : entries) {
+        if (!IsUploadOperation(entry.operation) || entry.cn == 0 || entry.baseCn != baseCn) continue;
+        const auto addTo = [&](std::vector<std::string>& to, const std::vector<std::string>& names) {
+            for (const auto& name : names)
+                if (std::find(uploads.begin(), uploads.end(), name) == uploads.end() &&
+                    std::find(deletes.begin(), deletes.end(), name) == deletes.end()) to.push_back(name);
+        };
+        addTo(uploads, entry.uploads);
+        addTo(deletes, entry.deletes);
     }
 
     // Only clear upload operations belonging to this session's clientId.
@@ -223,15 +271,26 @@ void RecordUploadBatchStart(uint32_t accountId, uint32_t appId) {
             RemoveUploadOperations(entries);
         }
     }
-    ReplaceOrAppendOperation(entries,
-        BuildDerivedEntry(*currentSession, Operation::UploadInProgress));
-    SaveStateUnlocked(accountId, appId, entries, currentSession);
+    Entry upload = BuildDerivedEntry(*currentSession, Operation::UploadInProgress);
+    upload.baseCn = baseCn;
+    upload.cn = cn;
+    upload.uploads = std::move(uploads);
+    upload.deletes = std::move(deletes);
+    ReplaceOrAppendOperation(entries, upload);
+    return SaveStateUnlocked(accountId, appId, entries, currentSession, /*orKeep=*/true);
+}
+
+void KeepUploadEntry(uint32_t accountId, uint32_t appId) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_keptUploads.insert({accountId, appId});
 }
 
 void RecordUploadBatchInterrupted(uint32_t accountId, uint32_t appId) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::optional<Entry> currentSession;
-    auto entries = LoadEntriesUnlocked(accountId, appId, &currentSession);
+    std::vector<Entry> entries;
+    if (!LoadEntriesUnlocked(accountId, appId, entries, &currentSession))
+        return LeftAlone("RecordUploadBatchInterrupted", appId);
 
     std::optional<Entry> pendingSeed;
     for (const auto& entry : entries) {
@@ -260,14 +319,23 @@ void RecordUploadBatchInterrupted(uint32_t accountId, uint32_t appId) {
     SaveStateUnlocked(accountId, appId, entries, currentSession);
 }
 
-void RecordUploadBatchEnd(uint32_t accountId, uint32_t appId) {
+bool RecordUploadBatchEnd(uint32_t accountId, uint32_t appId, uint64_t cn) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::optional<Entry> currentSession;
-    auto entries = LoadEntriesUnlocked(accountId, appId, &currentSession);
+    std::vector<Entry> entries;
+    if (!LoadEntriesUnlocked(accountId, appId, entries, &currentSession)) {
+        LeftAlone("RecordUploadBatchEnd", appId);
+        return false;
+    }
     // Success path only; use RecordUploadBatchInterrupted when the publish failed.
     // Clears both ops: leaving them pins HasInterruptedUpload true forever.
-    RemoveUploadOperations(entries);
-    SaveStateUnlocked(accountId, appId, entries, currentSession);
+    entries.erase(std::remove_if(entries.begin(), entries.end(), [cn](const Entry& entry) {
+        return IsUploadOperation(entry.operation) && entry.cn <= cn;
+    }), entries.end());
+    if (std::none_of(entries.begin(), entries.end(),
+                     [](const Entry& entry) { return IsUploadOperation(entry.operation); }))
+        g_keptUploads.erase({accountId, appId});
+    return SaveStateUnlocked(accountId, appId, entries, currentSession);
 }
 
 void RecordSuspendState(uint32_t accountId, uint32_t appId,
@@ -277,17 +345,22 @@ void RecordSuspendState(uint32_t accountId, uint32_t appId,
     currentSession->operation = Operation::AppSessionSuspended;
     currentSession->timeLastUpdated = static_cast<uint32_t>(std::time(nullptr));
 
-    auto entries = LoadEntriesUnlocked(accountId, appId);
+    std::vector<Entry> entries;
+    if (!LoadEntriesUnlocked(accountId, appId, entries)) return LeftAlone("RecordSuspendState", appId);
     RemoveOperation(entries, Operation::AppSessionSuspended);
     RemoveOperation(entries, Operation::AppSessionActive);
     // Only clear upload operations belonging to this session's clientId.
     entries.erase(std::remove_if(entries.begin(), entries.end(),
         [&session](const Entry& e) {
-            return IsUploadOperation(e.operation) && e.clientId == session.clientId;
+            return IsUploadOperation(e.operation) && e.cn == 0 && e.clientId == session.clientId;
         }), entries.end());
     ReplaceOrAppendOperation(entries,
         BuildDerivedEntry(*currentSession, Operation::AppSessionSuspended));
-    if (!uploadsCompleted) {
+    // An upload that tells which it is stays until RecordUploadBatchEnd: it can still be running.
+    const bool known = std::any_of(entries.begin(), entries.end(), [](const Entry& e) {
+        return IsUploadOperation(e.operation) && e.cn != 0;
+    });
+    if (!uploadsCompleted && !known) {
         // Use the original session's clientId so resume can find and clear this entry.
         Entry uploadPendingEntry = session;
         uploadPendingEntry.operation = Operation::UploadPending;
@@ -301,7 +374,9 @@ void RecordResumeState(uint32_t accountId, uint32_t appId,
                        uint64_t clientId) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::optional<Entry> currentSession;
-    auto entries = LoadEntriesUnlocked(accountId, appId, &currentSession);
+    std::vector<Entry> entries;
+    if (!LoadEntriesUnlocked(accountId, appId, entries, &currentSession))
+        return LeftAlone("RecordResumeState", appId);
     if (!currentSession.has_value()) {
         currentSession = Entry{};
         currentSession->machineName = "(recovered)";
@@ -316,10 +391,10 @@ void RecordResumeState(uint32_t accountId, uint32_t appId,
     // Resume clears upload-pending entries for THIS session (old or new clientId).
     entries.erase(std::remove_if(entries.begin(), entries.end(),
         [clientId, oldClientId](const Entry& e) {
-            return IsUploadOperation(e.operation) &&
-                   (e.clientId == clientId || e.clientId == oldClientId);
+            return IsUploadOperation(e.operation) && e.cn == 0 &&
+                   (e.operation == Operation::UploadInProgress ||
+                    e.clientId == clientId || e.clientId == oldClientId);
         }), entries.end());
-    RemoveOperation(entries, Operation::UploadInProgress);
     SaveStateUnlocked(accountId, appId, entries, currentSession);
 }
 
@@ -328,7 +403,19 @@ void RecordExitSyncState(uint32_t accountId, uint32_t appId,
                          uint64_t clientId) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::optional<Entry> currentSession;
-    auto entries = LoadEntriesUnlocked(accountId, appId, &currentSession);
+    std::vector<Entry> entries;
+    if (!LoadEntriesUnlocked(accountId, appId, entries, &currentSession))
+        return LeftAlone("RecordExitSyncState", appId);
+
+    const bool unfinished = !uploadsCompleted && uploadsRequired;
+    if (unfinished || g_keptUploads.count({accountId, appId})) {
+        for (const auto& entry : entries) {
+            if (!IsUploadOperation(entry.operation) || (unfinished && entry.cn == 0)) continue;
+            const Entry pending = BuildDerivedEntry(entry, Operation::UploadPending);
+            SaveStateUnlocked(accountId, appId, {pending}, std::nullopt);
+            return;
+        }
+    }
 
     RemoveOperation(entries, Operation::AppSessionSuspended);
     RemoveOperation(entries, Operation::AppSessionActive);
@@ -348,19 +435,29 @@ void RecordExitSyncState(uint32_t accountId, uint32_t appId,
 
 std::vector<Entry> LoadPending(uint32_t accountId, uint32_t appId) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return LoadEntriesUnlocked(accountId, appId);
+    std::vector<Entry> entries;
+    LoadEntriesUnlocked(accountId, appId, entries);
+    return entries;
+}
+
+bool IsReadable(uint32_t accountId, uint32_t appId) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::vector<Entry> unused;
+    return LoadEntriesUnlocked(accountId, appId, unused);
 }
 
 std::optional<Entry> LoadCurrentSession(uint32_t accountId, uint32_t appId) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::optional<Entry> currentSession;
-    LoadEntriesUnlocked(accountId, appId, &currentSession);
+    std::vector<Entry> unused;
+    LoadEntriesUnlocked(accountId, appId, unused, &currentSession);
     return currentSession;
 }
 
 bool HasPendingUpload(uint32_t accountId, uint32_t appId) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto entries = LoadEntriesUnlocked(accountId, appId);
+    std::vector<Entry> entries;
+    if (!LoadEntriesUnlocked(accountId, appId, entries)) return true;   // can't tell: assume so
     for (const auto& entry : entries) {
         if (entry.operation == Operation::UploadPending) return true;
     }
@@ -369,17 +466,30 @@ bool HasPendingUpload(uint32_t accountId, uint32_t appId) {
 
 bool HasInterruptedUpload(uint32_t accountId, uint32_t appId) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto entries = LoadEntriesUnlocked(accountId, appId);
+    std::vector<Entry> entries;
+    if (!LoadEntriesUnlocked(accountId, appId, entries)) return true;   // can't tell: assume so
     for (const auto& entry : entries) {
         if (IsUploadOperation(entry.operation)) return true;
     }
     return false;
 }
 
+std::optional<Entry> InterruptedUpload(uint32_t accountId, uint32_t appId) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::vector<Entry> entries;
+    LoadEntriesUnlocked(accountId, appId, entries);
+    std::optional<Entry> last;
+    for (const auto& entry : entries)
+        if (IsUploadOperation(entry.operation) && (!last || entry.cn > last->cn)) last = entry;
+    return last;
+}
+
 void ClearUploadPending(uint32_t accountId, uint32_t appId) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::optional<Entry> currentSession;
-    auto entries = LoadEntriesUnlocked(accountId, appId, &currentSession);
+    std::vector<Entry> entries;
+    if (!LoadEntriesUnlocked(accountId, appId, entries, &currentSession))
+        return LeftAlone("ClearUploadPending", appId);
     RemoveOperation(entries, Operation::UploadPending);
     SaveStateUnlocked(accountId, appId, entries, currentSession);
 }

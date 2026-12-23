@@ -404,6 +404,11 @@ static StateFetchResult FetchCloudStateLive(uint32_t accountId, uint32_t appId,
         }
 
         if (legacyResult.status == ManifestFetchStatus::Ok || legacyCN > 0) {
+            // That can also be a first save which is being published just now: the CN file is
+            // written right after the state. Migrating it would replace the state by a list
+            // without SHAs.
+            auto now = FetchCloudStateLive(accountId, appId, /*allowLegacyMigration=*/false);
+            if (now.status != StateFetchStatus::NotFound) return now;
             CloudAppState state;
             state.cn = legacyCN;
             if (legacyResult.status == ManifestFetchStatus::Ok) {
@@ -453,7 +458,8 @@ static StateFetchResult FetchCloudStateLive(uint32_t accountId, uint32_t appId,
             LOG("[AppState] FetchCloudState app %u: migrated from legacy (CN=%llu, %zu files)",
                 appId, state.cn, state.files.size());
 
-            if (PublishCloudState(accountId, appId, state)) {
+            if (PublishCloudState(accountId, appId, state, /*lockOnly=*/false, nullptr,
+                                  /*mergedOntoCN=*/0)) {
                 g_stateProvider->Remove(cnPath);
                 std::string manifestPath = CloudMetadataPath(accountId, appId,
                     CloudIntercept::kManifestFilename);

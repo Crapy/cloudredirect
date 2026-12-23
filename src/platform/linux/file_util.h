@@ -78,7 +78,7 @@ inline bool IsPathRedirectingReparsePoint(const std::string& /*path*/) {
     return false;
 }
 
-// Atomic write: write to .tmp, fsync, rename over target
+// See platform.h.
 bool AtomicWriteBinary(const std::string& path, const void* data, size_t len);
 bool AtomicWriteText(const std::string& path, const std::string& content);
 

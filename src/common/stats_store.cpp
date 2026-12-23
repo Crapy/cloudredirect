@@ -687,10 +687,20 @@ void Init(const std::string& storageRoot, const std::string& steamPath) {
     g_storageRoot = storageRoot + "/stats";
     g_cloudRoot = storageRoot;
     g_steamPath = steamPath;
-    fs::create_directories(g_storageRoot);
-    fs::create_directories(g_storageRoot + "/schemas");
+    std::error_code ec;                       // a full or read-only disk must not end Steam
+    fs::create_directories(FileUtil::Utf8ToPath(g_storageRoot + "/schemas"), ec);
+    if (ec) LOG("[Stats] Can't create %s: %s", g_storageRoot.c_str(), ec.message().c_str());
 
     LOG("[Stats] Store initialized at %s", g_storageRoot.c_str());
+}
+
+// As far as the folder can be listed; a range-for over the iterator throws when that ends early.
+static std::vector<fs::directory_entry> EntriesOf(const fs::path& folder) {
+    std::vector<fs::directory_entry> entries;
+    std::error_code ec;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
+        entries.push_back(*it);
+    return entries;
 }
 
 // Migrate unscoped stats files to account-scoped directory. Caller holds g_mutex.
@@ -703,7 +713,7 @@ static void MigrateUnscopedFiles(uint32_t accountId) {
 
     size_t moved = 0;
     // Move top-level .json files (stats/<appId>.json -> stats/<accountId>/<appId>.json)
-    for (const auto& entry : fs::directory_iterator(rootDir, ec)) {
+    for (const auto& entry : EntriesOf(rootDir)) {
         if (!entry.is_regular_file(ec)) continue;
         if (entry.path().extension() != ".json") continue;
         fs::path dest = acctDir / entry.path().filename();
@@ -717,7 +727,7 @@ static void MigrateUnscopedFiles(uint32_t accountId) {
     // Move schemas (stats/schemas/<appId>.bin -> stats/<accountId>/schemas/<appId>.bin)
     fs::path oldSchemas = rootDir / "schemas";
     if (fs::is_directory(oldSchemas, ec)) {
-        for (const auto& entry : fs::directory_iterator(oldSchemas, ec)) {
+        for (const auto& entry : EntriesOf(oldSchemas)) {
             if (!entry.is_regular_file(ec)) continue;
             if (entry.path().extension() != ".bin") continue;
             fs::path dest = acctDir / "schemas" / entry.path().filename();

@@ -850,7 +850,14 @@ std::string CmdPublishFullManifest(const std::string& provider, const std::strin
     CloudStorageCliGuard cloudSession;
     CloudStorage::Init(cloudRoot, std::move(prov));
 
-    CloudStorage::Manifest localManifest = CloudStorage::BuildManifestFromLocalBlobs(parsedAccountId, parsedAppId);
+    bool complete = false;
+    CloudStorage::Manifest localManifest =
+        CloudStorage::BuildManifestFromLocalBlobs(parsedAccountId, parsedAppId, &complete);
+    if (!complete || !LocalStorage::IsChangeNumberKnown(parsedAccountId, parsedAppId)) {
+        // Other devices would delete the files that are left out.
+        cloudSession.Finish();
+        return JsonError("Some of this device's save files are in use right now; try again");
+    }
     CloudStorage::CloudAppState state;
     state.cn = LocalStorage::GetChangeNumber(parsedAccountId, parsedAppId);
     for (const auto& [name, me] : localManifest) {

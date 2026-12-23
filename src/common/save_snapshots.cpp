@@ -27,17 +27,6 @@ std::atomic<int> g_sweepGraceSec{15 * 60};
 std::mutex g_appMutexesMutex;
 std::unordered_map<uint64_t, std::shared_ptr<std::mutex>> g_appMutexes;
 
-std::atomic<uint64_t> g_partSeq{0};
-
-uint64_t PartNonce() {
-    static const uint64_t nonce = [] {
-        std::random_device rd;
-        return (static_cast<uint64_t>(rd()) << 32) ^ rd() ^
-               static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-    }();
-    return nonce;
-}
-
 uint64_t NowUnix() { return static_cast<uint64_t>(std::time(nullptr)); }
 
 fs::path AppDir(uint32_t accountId, uint32_t appId) {
@@ -76,34 +65,11 @@ const char* IdKindToken(Kind k) {
     return "auto";
 }
 
-bool ReadWholeFile(const fs::path& p, std::string& out) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f) return false;
-    f.seekg(0, std::ios::end);
-    auto sz = f.tellg();
-    if (sz < 0 || static_cast<uint64_t>(sz) > 64ull * 1024 * 1024) return false;
-    f.seekg(0);
-    out.assign(static_cast<size_t>(sz), '\0');
-    if (sz > 0) f.read(out.data(), sz);
-    return static_cast<std::streamsize>(f.gcount()) == static_cast<std::streamsize>(sz) || sz == 0;
-}
-
-bool ReadWholeBinary(const fs::path& p, std::vector<uint8_t>& out) {
-    out.clear();
-    std::ifstream f(p, std::ios::binary);
-    if (!f) return false;
-    f.seekg(0, std::ios::end);
-    auto sz = f.tellg();
-    if (sz < 0) return false;
-    f.seekg(0);
-    out.resize(static_cast<size_t>(sz));
-    if (sz > 0) {
-        f.read(reinterpret_cast<char*>(out.data()), sz);
-        if (f.gcount() != sz) {
-            out.clear();
-            return false;
-        }
-    }
+bool ReadWholeText(const fs::path& p, std::string& out) {
+    std::vector<uint8_t> bytes;
+    if (FileUtil::ReadWholeFile(FileUtil::PathToUtf8(p), bytes) != FileRead::Ok ||
+        bytes.size() > 64ull * 1024 * 1024) return false;
+    out.assign(bytes.begin(), bytes.end());
     return true;
 }
 
@@ -191,41 +157,31 @@ bool WriteObject(uint32_t accountId, uint32_t appId, const std::vector<uint8_t>&
         TouchObject(finalPath);
         return true;
     }
-    // Unique temp name: two writers of one object never share a temp file.
-    fs::path part = finalPath;
-    part += ".part." + std::to_string(PartNonce()) + "." +
-            std::to_string(g_partSeq.fetch_add(1, std::memory_order_relaxed));
+    // Another process can store the same object at the same time: whoever is last wins.
     static const uint8_t kEmpty = 0;
     const void* bytes = data.empty() ? static_cast<const void*>(&kEmpty) : data.data();
-    if (!FileUtil::AtomicWriteBinary(FileUtil::PathToUtf8(part), bytes, data.size())) {
-        fs::remove(part, ec);
-        return false;
-    }
-    fs::rename(part, finalPath, ec);
-    if (ec) {
-        std::error_code ec2;
-        const bool exists = fs::is_regular_file(finalPath, ec2);
-        fs::remove(part, ec2);
-        if (!exists) {
-            LOG("[Snapshots] cannot store object %s: %s", hex.c_str(), ec.message().c_str());
-            return false;
-        }
-    }
-    return true;
+    if (FileUtil::AtomicWriteBinary(FileUtil::PathToUtf8(finalPath), bytes, data.size()) ||
+        fs::is_regular_file(finalPath, ec)) return true;
+    LOG("[Snapshots] cannot store object %s", hex.c_str());
+    return false;
 }
 
-std::vector<fs::path> ListIndexFiles(uint32_t accountId, uint32_t appId) {
+// *complete: false when the folder couldn't be listed to the end.
+std::vector<fs::path> ListIndexFiles(uint32_t accountId, uint32_t appId, bool* complete = nullptr) {
     std::vector<fs::path> out;
     std::error_code ec;
     const fs::path dir = IndexDir(accountId, appId);
-    if (!fs::is_directory(dir, ec)) return out;
+    const auto kind = fs::status(dir, ec).type();
+    if (complete) *complete = kind == fs::file_type::not_found;
+    if (kind != fs::file_type::directory) return out;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code fec;
-        if (!it->is_regular_file(fec)) continue;
+        if (!it->is_regular_file(fec) && !fec) continue;
         const fs::path& p = it->path();
         if (p.extension() != ".json") continue;
         out.push_back(p);
     }
+    if (complete) *complete = !ec;
     return out;
 }
 
@@ -359,7 +315,8 @@ bool ReadObject(uint32_t accountId, uint32_t appId, const std::vector<uint8_t>& 
     out.clear();
     if (sha.size() != 20 || !IsInitialized()) return false;
     std::vector<uint8_t> data;
-    if (!ReadWholeBinary(ObjectPath(accountId, appId, ShaToHex(sha)), data)) return false;
+    if (FileUtil::ReadWholeFile(FileUtil::PathToUtf8(ObjectPath(accountId, appId, ShaToHex(sha))),
+                                data) != FileRead::Ok) return false;
     if (FileUtil::SHA1(data.data(), data.size()) != sha) {
         LOG("[Snapshots] app %u: object %s is corrupt", appId, ShaToHex(sha).c_str());
         return false;
@@ -407,6 +364,11 @@ CaptureResult Capture(uint32_t accountId, uint32_t appId,
         } catch (const std::exception& e) {
             LOG("[Snapshots] app %u: reading %s threw: %s", appId, name.c_str(), e.what());
         }
+        if (f == Fetch::Busy) {
+            r.error = name + " can't be read now";
+            r.notNow = true;
+            return r;
+        }
         if ((f == Fetch::Missing && req.allowMissing) || (f == Fetch::Error && req.allowUnreadable)) {
             r.droppedMissing.push_back(name);
             continue;
@@ -422,7 +384,7 @@ CaptureResult Capture(uint32_t accountId, uint32_t appId,
         }
         if (!WriteObject(accountId, appId, ref.sha, data)) {
             r.error = "cannot store content of " + name;
-            r.cannotStore = true;
+            r.notNow = true;
             return r;
         }
         stored.size = data.size();
@@ -447,7 +409,7 @@ CaptureResult Capture(uint32_t accountId, uint32_t appId,
     fs::create_directories(indexDir, ec);
     if (ec) {
         r.error = "cannot create snapshot folder: " + ec.message();
-        r.cannotStore = true;
+        r.notNow = true;
         return r;
     }
     const std::string base = std::to_string(s.createdUnix) + "-" + std::to_string(s.cn) +
@@ -460,7 +422,7 @@ CaptureResult Capture(uint32_t accountId, uint32_t appId,
     const std::string json = Json::Stringify(SnapshotToJson(s));
     if (!FileUtil::AtomicWriteText(FileUtil::PathToUtf8(indexDir / (id + ".json")), json)) {
         r.error = "cannot write snapshot index";
-        r.cannotStore = true;
+        r.notNow = true;
         return r;
     }
     LOG("[Snapshots] app %u: saved %s snapshot %s (CN %llu, %zu file(s)%s)",
@@ -477,7 +439,7 @@ std::vector<Snapshot> List(uint32_t accountId, uint32_t appId) {
     for (const auto& p : ListIndexFiles(accountId, appId)) {
         std::string json;
         Snapshot s;
-        if (!ReadWholeFile(p, json) || !ParseSnapshotJson(json, s)) {
+        if (!ReadWholeText(p, json) || !ParseSnapshotJson(json, s)) {
             LOG("[Snapshots] app %u: skipping unreadable index %s",
                 appId, FileUtil::PathToUtf8(p).c_str());
             continue;
@@ -540,7 +502,7 @@ std::vector<AppSummary> ListApps(uint32_t accountId) {
 bool Load(uint32_t accountId, uint32_t appId, const std::string& id, Snapshot& out) {
     if (!IsInitialized() || !IsValidId(id)) return false;
     std::string json;
-    if (!ReadWholeFile(IndexDir(accountId, appId) / (id + ".json"), json)) return false;
+    if (!ReadWholeText(IndexDir(accountId, appId) / (id + ".json"), json)) return false;
     Snapshot s;
     if (!ParseSnapshotJson(json, s) || s.id != id) return false;
     out = std::move(s);
@@ -562,9 +524,8 @@ bool HasSnapshotOf(uint32_t accountId, uint32_t appId, const FileMap& files) {
 
 bool Delete(uint32_t accountId, uint32_t appId, const std::string& id) {
     if (!IsInitialized() || !IsValidId(id)) return false;
-    std::error_code ec;
-    const bool removed = fs::remove(IndexDir(accountId, appId) / (id + ".json"), ec);
-    if (!removed || ec) return false;
+    if (!Exists(accountId, appId, id) ||
+        !FileUtil::RemoveFile(FileUtil::PathToUtf8(IndexDir(accountId, appId) / (id + ".json")))) return false;
     LOG("[Snapshots] app %u: deleted snapshot %s", appId, id.c_str());
     SweepObjects(accountId, appId);
     return true;
@@ -576,9 +537,8 @@ void PruneAuto(uint32_t accountId, uint32_t appId, int keep) {
     for (const auto& s : List(accountId, appId)) {
         if (s.kind != Kind::Auto && s.kind != Kind::Cloud) continue;
         if (++seen <= keep) continue;
-        std::error_code ec;
-        fs::remove(IndexDir(accountId, appId) / (s.id + ".json"), ec);
-        LOG("[Snapshots] app %u: pruned snapshot %s", appId, s.id.c_str());
+        if (FileUtil::RemoveFile(FileUtil::PathToUtf8(IndexDir(accountId, appId) / (s.id + ".json"))))
+            LOG("[Snapshots] app %u: pruned snapshot %s", appId, s.id.c_str());
     }
     SweepObjects(accountId, appId);
 }
@@ -586,10 +546,13 @@ void PruneAuto(uint32_t accountId, uint32_t appId, int keep) {
 void SweepObjects(uint32_t accountId, uint32_t appId) {
     if (!IsInitialized()) return;
     std::unordered_set<std::string> referenced;
-    for (const auto& p : ListIndexFiles(accountId, appId)) {
+    bool complete = false;
+    const auto indexFiles = ListIndexFiles(accountId, appId, &complete);
+    if (!complete) return;      // the others may reference objects: keep everything
+    for (const auto& p : indexFiles) {
         std::string json;
         Snapshot s;
-        if (!ReadWholeFile(p, json) || !ParseSnapshotJson(json, s)) {
+        if (!ReadWholeText(p, json) || !ParseSnapshotJson(json, s)) {
             // An index we can't read may still reference objects: keep everything.
             LOG("[Snapshots] app %u: sweep skipped, unreadable index %s",
                 appId, FileUtil::PathToUtf8(p).c_str());
@@ -620,10 +583,8 @@ void SweepObjects(uint32_t accountId, uint32_t appId) {
             if (now - mtime < grace) continue;
             doomed.push_back(it->path());
         }
-        for (const auto& p : doomed) {
-            std::error_code rec;
-            if (fs::remove(p, rec)) ++removed;
-        }
+        for (const auto& p : doomed)
+            removed += FileUtil::RemoveFile(FileUtil::PathToUtf8(p));
     }
     for (const auto& d : shardDirs) {
         std::error_code dec;

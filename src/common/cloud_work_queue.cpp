@@ -757,11 +757,7 @@ void Shutdown() {
             t.join();
         }
 #else
-        // No timed join on POSIX; best-effort sleep then join.
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        if (t.joinable()) {
-            t.join();
-        }
+        t.join();            // no timed join on POSIX
 #endif
     }
     g_workerThreads.clear();

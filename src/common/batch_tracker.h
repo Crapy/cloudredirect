@@ -30,6 +30,8 @@ struct UploadBatchState {
     std::unordered_set<std::string> deletes;
     std::unordered_map<std::string, uint32_t> filePlatforms; // filename -> platforms_to_sync
     std::unordered_map<std::string, UploadFileMeta> uploadMeta; // filename -> uploaded sha/size/ts
+    // Handed over by Steam but not stored. Steam may count them as synced all the same.
+    std::unordered_set<std::string> failed;
 };
 
 // Allocate the next unique batch ID (monotonic per process).
@@ -48,6 +50,8 @@ void BatchTracker_RecordUpload(uint32_t accountId, uint32_t appId,
                                const std::string& filename,
                                const std::vector<uint8_t>& sha,
                                uint64_t size, uint64_t timestamp);
+// Record a file of the active batch that was handed over but couldn't be stored.
+void BatchTracker_RecordFailed(uint32_t accountId, uint32_t appId, const std::string& filename);
 // Record a file delete in the active batch.  No-op if no active batch.
 void BatchTracker_RecordDelete(uint32_t accountId, uint32_t appId,
                                const std::string& filename);

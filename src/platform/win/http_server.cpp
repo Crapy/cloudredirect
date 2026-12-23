@@ -1,6 +1,7 @@
 #include "http_server.h"
 #include "http_util.h"
 #include "file_util.h"
+#include "platform.h"
 #include "cloud_storage.h"
 #include "cloud_provider.h"
 #include "log.h"
@@ -688,28 +689,21 @@ uint64_t GetBlobSize(uint32_t accountId, uint32_t appId, const std::string& file
     return ec ? 0 : (uint64_t)sz;
 }
 
-std::vector<uint8_t> ReadBlob(uint32_t accountId, uint32_t appId, const std::string& filename) {
+bool ReadBlob(uint32_t accountId, uint32_t appId, const std::string& filename,
+              std::vector<uint8_t>& out) {
+    out.clear();
+    const std::string path = BlobPath(accountId, appId, filename);
+    if (!ValidateBlobPath(path)) return false;
     {
         std::lock_guard<std::mutex> lk(g_memBlobMtx);
         auto it = g_memBlobs.find({accountId, appId, filename});
         if (it != g_memBlobs.end()) {
-            std::vector<uint8_t> data = it->second;  // copy out
-            // Retry disk write now that the lock is likely released.
-            std::string blobPath = BlobPath(accountId, appId, filename);
-            if (FileUtil::AtomicWriteBinary(blobPath, data.data(), data.size(), nullptr)) {
-                g_memBlobs.erase(it);
-            }
-            return data;
+            out = std::move(it->second);   // the caller stores it
+            g_memBlobs.erase(it);
+            return true;
         }
     }
-    std::string path = BlobPath(accountId, appId, filename);
-    if (!ValidateBlobPath(path)) return {};
-    std::ifstream f(FileUtil::Utf8ToPath(path), std::ios::binary);
-    if (!f) return {};
-    return std::vector<uint8_t>(
-        std::istreambuf_iterator<char>(f),
-        std::istreambuf_iterator<char>()
-    );
+    return Platform().ReadWholeFile(path, out) == FileRead::Ok;
 }
 
 bool DeleteBlob(uint32_t accountId, uint32_t appId, const std::string& filename) {
@@ -719,8 +713,7 @@ bool DeleteBlob(uint32_t accountId, uint32_t appId, const std::string& filename)
     }
     std::string path = BlobPath(accountId, appId, filename);
     if (!ValidateBlobPath(path)) return false;
-    std::error_code ec;
-    return std::filesystem::remove(FileUtil::Utf8ToPath(path), ec);
+    return Platform().RemoveFile(path, /*patient=*/false);   // the store waits for it if need be
 }
 
 } // namespace HttpServer

@@ -21,4 +21,5 @@ public:
 private:
     std::string m_root; // absolute path, ends with separator
     std::string ToFullPath(const std::string& relPath) const;
+    bool IsReachable() const;
 };

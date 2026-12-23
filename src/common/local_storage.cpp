@@ -4,6 +4,7 @@
 #include "cloud_metadata_paths.h"
 #include "file_util.h"
 #include "log.h"
+#include "notes.h"
 #include "steam_root_ids.h"
 
 using CloudIntercept::kCNFilename;
@@ -596,27 +597,23 @@ bool IsAppInstalled(const std::string& steamPath, uint32_t appId) {
     return AutoCloudScan::IsAppInstalled(steamPath, appId);
 }
 
-// Corrupt => caller quarantines. Legacy "0" reads as Absent.
-enum class CNParseResult { Absent, Valid, Corrupt };
+// Corrupt => caller quarantines. Legacy "0" reads as Absent. Unreadable: it may well be
+// there; guessing 0 would let an older cloud save look newer.
+enum class CNParseResult { Absent, Valid, Corrupt, Unreadable };
 
 static CNParseResult ReadCNFile(const std::string& path, uint64_t& outCn) {
     outCn = 0;
     try {
-        std::ifstream f(FileUtil::Utf8ToPath(path), std::ios::binary);
-        if (!f) return CNParseResult::Absent;
-
+        std::string content;
+        switch (Notes::Load(path, content)) {
+            case FileRead::Missing: return CNParseResult::Absent;
+            case FileRead::Unreadable: return CNParseResult::Unreadable;
+            case FileRead::Ok: break;
+        }
         // uint64 decimal max = 20 digits; 64 covers any valid trailer.
         constexpr size_t kMaxCNBytes = 64;
-        char buf[kMaxCNBytes + 1] = {0};
-        f.read(buf, kMaxCNBytes);
-        std::streamsize n = f.gcount();
-        if (n <= 0) return CNParseResult::Corrupt;
+        if (content.empty() || content.size() > kMaxCNBytes) return CNParseResult::Corrupt;
 
-        if (static_cast<size_t>(n) == kMaxCNBytes && f.peek() != EOF) {
-            return CNParseResult::Corrupt;
-        }
-
-        std::string content(buf, static_cast<size_t>(n));
         // Reject torn writes like "847\0<junk>".
         for (char c : content) {
             if (c == '\0') return CNParseResult::Corrupt;
@@ -700,7 +697,8 @@ static void RemoveLegacyMetadataIfPresent(const std::string& legacyPath,
     }
 }
 
-// Caller holds g_mutex. Returns true on success.
+// Caller holds g_mutex. Returns true once it is on the disk; if not, it counts for this
+// process all the same (see notes.h).
 static bool SaveChangeNumberLocked(uint32_t accountId, uint32_t appId) {
     auto key = MakeKey(accountId, appId);
     auto it = g_changeNumbers.find(key);
@@ -708,7 +706,7 @@ static bool SaveChangeNumberLocked(uint32_t accountId, uint32_t appId) {
 
     std::string appDir = GetAppPathInternal(accountId, appId);
     std::string cnPath = appDir + kCNFilename;
-    if (FileUtil::AtomicWriteText(cnPath, std::to_string(it->second))) {
+    if (Notes::Save(cnPath, std::to_string(it->second))) {
         LOG("SaveChangeNumber: persisted CN=%llu for app %u", it->second, appId);
         RemoveLegacyMetadataIfPresent(appDir + kLegacyCNFilename, kLegacyCNFilename, appId);
         return true;
@@ -776,6 +774,9 @@ uint64_t GetChangeNumber(uint32_t accountId, uint32_t appId) {
         case CNParseResult::Corrupt:
             QuarantineCorruptCNFile(cnPath, appId);
             break;
+        case CNParseResult::Unreadable:
+            LOG("GetChangeNumber: the CN of app %u can't be read now", appId);
+            return 0;                       // see IsChangeNumberKnown
         case CNParseResult::Absent:
             break;
     }
@@ -789,6 +790,9 @@ uint64_t GetChangeNumber(uint32_t accountId, uint32_t appId) {
         case CNParseResult::Corrupt:
             QuarantineCorruptCNFile(legacyCnPath, appId);
             break;
+        case CNParseResult::Unreadable:
+            LOG("GetChangeNumber: the CN of app %u can't be read now", appId);
+            return 0;
         case CNParseResult::Absent:
             break;
     }
@@ -800,78 +804,23 @@ uint64_t GetChangeNumber(uint32_t accountId, uint32_t appId) {
     return 0;
 }
 
-// Lazy load; ++ on a missing key would silently regress to 1.
-static void EnsureCNCachedLocked(uint32_t accountId, uint32_t appId) {
-    auto key = MakeKey(accountId, appId);
-    if (g_changeNumbers.count(key)) return;
-
-    std::string appPath = GetAppPathInternal(accountId, appId);
-    std::string cnPath = appPath + kCNFilename;
-    std::string legacyCnPath = appPath + kLegacyCNFilename;
-    uint64_t cn = 1;
-    uint64_t parsed = 0;
-
-    switch (ReadCNFile(cnPath, parsed)) {
-        case CNParseResult::Valid:
-            cn = parsed;
-            g_changeNumbers[key] = cn;
-            return;
-        case CNParseResult::Corrupt:
-            QuarantineCorruptCNFile(cnPath, appId);
-            break;
-        case CNParseResult::Absent:
-            break;
-    }
-
-    switch (ReadCNFile(legacyCnPath, parsed)) {
-        case CNParseResult::Valid:
-            cn = parsed;
-            g_changeNumbers[key] = cn;
-            SaveChangeNumberLocked(accountId, appId);  // Migrate to new location
-            return;
-        case CNParseResult::Corrupt:
-            QuarantineCorruptCNFile(legacyCnPath, appId);
-            break;
-        case CNParseResult::Absent:
-            break;
-    }
-
-    g_changeNumbers[key] = cn;
+bool IsChangeNumberKnown(uint32_t accountId, uint32_t appId) {
+    GetChangeNumber(accountId, appId);
+    std::shared_lock<std::shared_mutex> lock(g_mutex);
+    return g_changeNumbers.count(MakeKey(accountId, appId)) > 0;
 }
 
-void SetChangeNumber(uint32_t accountId, uint32_t appId, uint64_t cn) {
+bool SetChangeNumber(uint32_t accountId, uint32_t appId, uint64_t cn) {
     std::lock_guard<std::shared_mutex> lock(g_mutex);
-    auto key = MakeKey(accountId, appId);
-
-    // Snapshot for rollback on persist failure.
-    auto prevIt = g_changeNumbers.find(key);
-    bool hadPrev = prevIt != g_changeNumbers.end();
-    uint64_t prevCN = hadPrev ? prevIt->second : 0;
-
-    g_changeNumbers[key] = cn;
-    if (!SaveChangeNumberLocked(accountId, appId)) {
-        if (hadPrev) g_changeNumbers[key] = prevCN;
-        else g_changeNumbers.erase(key);
-        LOG("SetChangeNumber: persist failed for app %u, rolled back in-memory CN", appId);
-        return;
-    }
-    LOG("SetChangeNumber: CN=%llu for app %u", cn, appId);
+    g_changeNumbers[MakeKey(accountId, appId)] = cn;
+    const bool saved = SaveChangeNumberLocked(accountId, appId);
+    LOG("SetChangeNumber: CN=%llu for app %u%s", cn, appId, saved ? "" : " (not on disk yet)");
+    return saved;
 }
 
-uint64_t IncrementChangeNumber(uint32_t accountId, uint32_t appId) {
-    std::lock_guard<std::shared_mutex> lock(g_mutex);
-    auto key = MakeKey(accountId, appId);
-    EnsureCNCachedLocked(accountId, appId);
-    uint64_t prevCN = g_changeNumbers[key];
-    uint64_t newCN  = prevCN + 1;
-    g_changeNumbers[key] = newCN;
-    if (!SaveChangeNumberLocked(accountId, appId)) {
-        g_changeNumbers[key] = prevCN;
-        LOG("IncrementChangeNumber: persist failed for app %u, rolled back to %llu",
-            appId, prevCN);
-        return prevCN;
-    }
-    return newCN;
+bool IsChangeNumberSaved(uint32_t accountId, uint32_t appId) {
+    std::shared_lock<std::shared_mutex> lock(g_mutex);
+    return Notes::IsSettled(GetAppPathInternal(accountId, appId) + kCNFilename);
 }
 
 std::vector<uint8_t> SHA1(const uint8_t* data, size_t len) {
@@ -943,27 +892,33 @@ std::vector<uint8_t> SHA1(const uint8_t* data, size_t len) {
     return hash;
 }
 
-// Streaming SHA1 (UTF-8 path).
-static std::vector<uint8_t> SHA1File(const std::string& path) {
-    std::ifstream f(FileUtil::Utf8ToPath(path), std::ios::binary);
-    if (!f) return {};
-
-    f.seekg(0, std::ios::end);
-    auto size = f.tellg();
-    if (size < 0) return {};
-    if (size == 0) { static const uint8_t empty = 0; return SHA1(&empty, 0); }
-    f.seekg(0);
-    std::vector<uint8_t> buf((size_t)size);
-    if (!f.read(reinterpret_cast<char*>(buf.data()), (size_t)size)) {
-        auto actual = f.gcount();
-        if (actual == 0) return {};
-        buf.resize(static_cast<size_t>(actual));
-    }
-    return SHA1(buf.data(), buf.size());
+static FileRead SHA1File(const std::string& path, std::vector<uint8_t>& sha) {
+    std::vector<uint8_t> content;
+    const FileRead read = FileUtil::ReadWholeFile(path, content);
+    static const uint8_t empty = 0;
+    if (read == FileRead::Ok) sha = SHA1(content.empty() ? &empty : content.data(), content.size());
+    else sha.clear();
+    return read;
 }
 
-std::vector<FileEntry> GetFileList(uint32_t accountId, uint32_t appId) {
+// "<note>.cloudredirect.tmp" and "<name>.tmp.<n>.<n>". Now such files have a reserved name.
+bool IsOldTemporaryFile(const std::string& name) {
+    const size_t tmp = name.rfind(".tmp");
+    if (tmp == std::string::npos) return false;
+    const std::string rest = name.substr(tmp + 4);
+    if (rest.empty()) return CloudIntercept::IsReservedBlobFilename(name.substr(0, tmp));
+    const size_t dot = rest.find('.', 1);
+    const auto digits = [](const std::string& s) {
+        return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos;
+    };
+    return rest[0] == '.' && dot != std::string::npos &&
+           digits(rest.substr(1, dot - 1)) && digits(rest.substr(dot + 1));
+}
+
+std::vector<FileEntry> GetFileList(uint32_t accountId, uint32_t appId, bool* complete) {
     std::vector<FileEntry> result;
+    bool everything = true;
+    if (complete) *complete = false;
 
     struct PendingFile {
         std::string relPath;
@@ -979,13 +934,14 @@ std::vector<FileEntry> GetFileList(uint32_t accountId, uint32_t appId) {
         std::string appRootNorm = FileUtil::MakePathPrefix(appRoot);
         auto appRootFs = FileUtil::Utf8ToPath(appRoot);
         std::error_code ec;
-        if (!std::filesystem::exists(appRootFs, ec) || ec) return result;
+        if (!std::filesystem::exists(appRootFs, ec) || ec) {
+            if (complete) *complete = !ec;
+            return result;
+        }
 
-        // ec overload: never unwind out of the RPC hot path.
-        std::filesystem::recursive_directory_iterator it(
-            appRootFs,
-            std::filesystem::directory_options::skip_permission_denied,
-            ec);
+        // ec overload: never unwind out of the RPC hot path. A folder that can't be opened ends
+        // it: whoever needs all files must not take those in there for deleted.
+        std::filesystem::recursive_directory_iterator it(appRootFs, ec);
         if (ec) {
             LOG("GetFileList: iterator init failed for '%s': %s",
                 appRoot.c_str(), ec.message().c_str());
@@ -996,6 +952,7 @@ std::vector<FileEntry> GetFileList(uint32_t accountId, uint32_t appId) {
             const auto& entry = *it;
             std::error_code fileEc;
             if (!entry.is_regular_file(fileEc) || fileEc) {
+                if (fileEc) everything = false;
                 it.increment(ec);
                 if (ec) break;
                 continue;
@@ -1009,7 +966,7 @@ std::vector<FileEntry> GetFileList(uint32_t accountId, uint32_t appId) {
             }
 
             // Keep file inventory aligned with the shared internal-metadata list.
-            if (CloudIntercept::IsReservedBlobFilename(relPath)) {
+            if (CloudIntercept::IsReservedBlobFilename(relPath) || IsOldTemporaryFile(relPath)) {
                 it.increment(ec);
                 if (ec) break;
                 continue;
@@ -1022,6 +979,7 @@ std::vector<FileEntry> GetFileList(uint32_t accountId, uint32_t appId) {
 
             auto ftime = std::filesystem::last_write_time(entry.path(), fileEc);
             if (fileEc) {
+                everything = false;
                 it.increment(ec);
                 if (ec) break;
                 continue;
@@ -1032,6 +990,7 @@ std::vector<FileEntry> GetFileList(uint32_t accountId, uint32_t appId) {
             auto sz = entry.file_size(fileEc);
             if (!fileEc) rawSize = (uint64_t)sz;
             else {
+                everything = false;
                 it.increment(ec);
                 if (ec) break;
                 continue;
@@ -1050,18 +1009,17 @@ std::vector<FileEntry> GetFileList(uint32_t accountId, uint32_t appId) {
         if (ec) {
             LOG("GetFileList: iteration aborted for '%s': %s (kept %zu entries)",
                 appRoot.c_str(), ec.message().c_str(), pending.size());
+            everything = false;
         }
     }
     for (auto& pf : pending) {
-        auto sha = SHA1File(pf.fullPath);
-        if (sha.empty()) {
-            std::error_code existEc;
-            if (std::filesystem::exists(FileUtil::Utf8ToPath(pf.fullPath), existEc) && !existEc) {
-                LOG("GetFileList: SHA1 failed for existing file %s (I/O error, not deleted)",
-                    pf.fullPath.c_str());
-            }
-            continue;
+        std::vector<uint8_t> sha;
+        const FileRead read = SHA1File(pf.fullPath, sha);
+        if (read == FileRead::Unreadable) {
+            LOG("GetFileList: %s can't be read now (not deleted)", pf.fullPath.c_str());
+            everything = false;
         }
+        if (read != FileRead::Ok) continue;
 
         FileEntry fe;
         fe.filename = std::move(pf.relPath);
@@ -1073,6 +1031,7 @@ std::vector<FileEntry> GetFileList(uint32_t accountId, uint32_t appId) {
         result.push_back(std::move(fe));
     }
 
+    if (complete) *complete = everything;
     return result;
 }
 
@@ -1085,22 +1044,29 @@ std::optional<FileEntry> GetFileEntry(uint32_t accountId, uint32_t appId, const 
         if (fullPath.empty()) return std::nullopt;
 
         std::error_code statEc;
-        auto fp = FileUtil::Utf8ToPath(fullPath);
-        if (!std::filesystem::exists(fp, statEc) || statEc) return std::nullopt;
-        if (!std::filesystem::is_regular_file(fp, statEc) || statEc) return std::nullopt;
+        const auto kind = std::filesystem::status(FileUtil::Utf8ToPath(fullPath), statEc).type();
+        if (kind == std::filesystem::file_type::none) {       // no telling now
+            FileEntry fe;
+            fe.filename = filename;
+            return fe;
+        }
+        if (kind != std::filesystem::file_type::regular) return std::nullopt;
     }
 
     // Phase 2 unlocked; TOCTOU between phases caught by try/catch.
     try {
-        auto sha = SHA1File(fullPath);
+        std::vector<uint8_t> sha;
+        if (SHA1File(fullPath, sha) == FileRead::Missing) return std::nullopt;
         auto fp = FileUtil::Utf8ToPath(fullPath);
-        std::error_code statEc;
+        std::error_code statEc, sizeEc;
         auto ftime = std::filesystem::last_write_time(fp, statEc);
-        if (statEc) return std::nullopt;
-        uint64_t ts = FileTimeToUnixSeconds(ftime);
-
-        auto sz = std::filesystem::file_size(fp, statEc);
-        if (statEc) return std::nullopt;
+        uint64_t ts = statEc ? 0 : FileTimeToUnixSeconds(ftime);
+        auto sz = std::filesystem::file_size(fp, sizeEc);
+        if (statEc || sizeEc) {
+            if (!std::filesystem::exists(fp, statEc) && !statEc) return std::nullopt;
+            sha.clear();
+            sz = 0;
+        }
 
         FileEntry fe;
         fe.filename = filename;
@@ -1115,55 +1081,15 @@ std::optional<FileEntry> GetFileEntry(uint32_t accountId, uint32_t appId, const 
     }
 }
 
-std::vector<uint8_t> ReadFile(uint32_t accountId, uint32_t appId, const std::string& filename) {
+FileRead ReadFile(uint32_t accountId, uint32_t appId, const std::string& filename,
+                  std::vector<uint8_t>& out) {
+    out.clear();
     std::shared_lock<std::shared_mutex> lock(g_mutex);
 
     std::string appRoot = GetAppPathInternal(accountId, appId);
     std::string fullPath = ValidateFilename(appRoot, filename);
-    if (fullPath.empty()) return {};
-
-    std::ifstream f(FileUtil::Utf8ToPath(fullPath), std::ios::binary);
-    if (!f) return {};
-    return std::vector<uint8_t>(
-        std::istreambuf_iterator<char>(f),
-        std::istreambuf_iterator<char>()
-    );
-}
-
-bool WriteFile(uint32_t accountId, uint32_t appId, const std::string& filename, const uint8_t* data, size_t len) {
-    std::lock_guard<std::shared_mutex> lock(g_mutex);
-
-    std::string appRoot = GetAppPathInternal(accountId, appId);
-    std::string fullPath = ValidateFilename(appRoot, filename);
-    if (fullPath.empty()) {
-        LOG("WriteFile BLOCKED: path traversal in filename '%s'", filename.c_str());
-        return false;
-    }
-
-    auto parent = FileUtil::Utf8ToPath(fullPath).parent_path();
-    std::error_code dirEc;
-    std::filesystem::create_directories(parent, dirEc);
-    if (dirEc) {
-        LOG("WriteFile: create_directories failed for '%s': %s",
-            FileUtil::PathToUtf8(parent).c_str(), dirEc.message().c_str());
-        return false;
-    }
-
-    if (!FileUtil::AtomicWriteBinary(fullPath, data, len)) {
-        LOG("WriteFile failed: %s (%zu bytes)", fullPath.c_str(), len);
-        return false;
-    }
-    EnsureCNCachedLocked(accountId, appId);
-    auto cnKey = MakeKey(accountId, appId);
-    uint64_t prevCN = g_changeNumbers[cnKey];
-    g_changeNumbers[cnKey] = prevCN + 1;
-    if (!SaveChangeNumberLocked(accountId, appId)) {
-        // File is durable; keep incremented in-memory CN so cloud sync sees it.
-        LOG("WriteFile: cn.dat persist failed for app %u; file %s preserved on disk, CN will advance on next write",
-            appId, fullPath.c_str());
-    }
-    LOG("WriteFile: app %u %s (%zu bytes)", appId, filename.c_str(), len);
-    return true;
+    if (fullPath.empty()) return FileRead::Missing;
+    return FileUtil::ReadWholeFile(fullPath, out);
 }
 
 bool WriteFileNoIncrement(uint32_t accountId, uint32_t appId, const std::string& filename, const uint8_t* data, size_t len) {
@@ -1204,40 +1130,6 @@ bool WriteFileNoIncrement(uint32_t accountId, uint32_t appId, const std::string&
     return true;
 }
 
-bool DeleteFile(uint32_t accountId, uint32_t appId, const std::string& filename) {
-    std::lock_guard<std::shared_mutex> lock(g_mutex);
-
-    std::string appRoot = GetAppPathInternal(accountId, appId);
-    std::string fullPath = ValidateFilename(appRoot, filename);
-    if (fullPath.empty()) {
-        LOG("DeleteFile BLOCKED: path traversal in filename '%s'", filename.c_str());
-        return false;
-    }
-
-    std::error_code ec;
-    bool removed = std::filesystem::remove(FileUtil::Utf8ToPath(fullPath), ec);
-    if (ec) {
-        LOG("DeleteFile: remove failed for '%s': %s",
-            fullPath.c_str(), ec.message().c_str());
-        return false;
-    }
-    if (removed) {
-        EnsureCNCachedLocked(accountId, appId);
-        auto cnKey = MakeKey(accountId, appId);
-        uint64_t prevCN = g_changeNumbers[cnKey];
-        g_changeNumbers[cnKey] = prevCN + 1;
-        if (!SaveChangeNumberLocked(accountId, appId)) {
-            g_changeNumbers[cnKey] = prevCN;
-            LOG("DeleteFile: cn.dat persist failed for app %u after removing %s; rolled back CN",
-                appId, filename.c_str());
-            return false;
-        }
-        LOG("DeleteFile: app %u %s", appId, filename.c_str());
-        return true;
-    }
-    return false;
-}
-
 bool RestoreFileIfUnchanged(uint32_t accountId, uint32_t appId,
                             const std::string& filename,
                             const std::vector<uint8_t>& expectedData,
@@ -1253,16 +1145,11 @@ bool RestoreFileIfUnchanged(uint32_t accountId, uint32_t appId,
     }
 
     std::vector<uint8_t> currentData;
-    {
-        std::ifstream f(FileUtil::Utf8ToPath(fullPath), std::ios::binary);
-        if (f) {
-            currentData.assign(std::istreambuf_iterator<char>(f),
-                               std::istreambuf_iterator<char>());
-        } else if (hadOriginal) {
-            LOG("RestoreFileIfUnchanged: %s missing, expected to restore original; skipping",
-                filename.c_str());
-            return false;
-        }
+    const FileRead read = FileUtil::ReadWholeFile(fullPath, currentData);
+    if (read == FileRead::Unreadable || (read == FileRead::Missing && hadOriginal)) {
+        LOG("RestoreFileIfUnchanged: %s %s; skipping", filename.c_str(),
+            read == FileRead::Missing ? "missing, expected to restore original" : "can't be read now");
+        return false;
     }
     if (currentData != expectedData) {
         LOG("RestoreFileIfUnchanged: %s modified concurrently; skipping rollback",
@@ -1270,23 +1157,16 @@ bool RestoreFileIfUnchanged(uint32_t accountId, uint32_t appId,
         return false;
     }
 
-    std::error_code ec;
     if (hadOriginal) {
-        std::filesystem::copy_file(FileUtil::Utf8ToPath(backupPath),
-                                   FileUtil::Utf8ToPath(fullPath),
-                                   std::filesystem::copy_options::overwrite_existing, ec);
-        if (ec) {
-            LOG("RestoreFileIfUnchanged: copy failed for %s: %s",
-                filename.c_str(), ec.message().c_str());
+        std::vector<uint8_t> original;
+        if (FileUtil::ReadWholeFile(backupPath, original) != FileRead::Ok ||
+            !FileUtil::AtomicWriteBinary(fullPath, original.data(), original.size())) {
+            LOG("RestoreFileIfUnchanged: copy failed for %s", filename.c_str());
             return false;
         }
-    } else {
-        std::filesystem::remove(FileUtil::Utf8ToPath(fullPath), ec);
-        if (ec) {
-            LOG("RestoreFileIfUnchanged: remove failed for %s: %s",
-                filename.c_str(), ec.message().c_str());
-            return false;
-        }
+    } else if (!FileUtil::RemoveFile(fullPath)) {
+        LOG("RestoreFileIfUnchanged: remove failed for %s", filename.c_str());
+        return false;
     }
     LOG("RestoreFileIfUnchanged: %s restored (hadOriginal=%d)", filename.c_str(), hadOriginal ? 1 : 0);
     return true;

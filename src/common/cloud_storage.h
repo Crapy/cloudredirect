@@ -103,6 +103,9 @@ bool HasLocalBlob(uint32_t accountId, uint32_t appId,
 
 // GC: delete unreferenced blobs. Returns count deleted, or -1 on error.
 int GarbageCollectBlobs(uint32_t accountId, uint32_t appId);
+#ifdef CLOUDREDIRECT_TESTING
+void SetOrphanMinAgeForTesting(int seconds);
+#endif
 
 bool SyncFromCloud(uint32_t accountId, uint32_t appId);
 std::vector<uint32_t> SyncAllFromCloud(uint32_t accountId);

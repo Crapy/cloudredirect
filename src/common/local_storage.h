@@ -1,6 +1,7 @@
 #pragma once
 #include "common.h"
 #include "local_metadata_store.h"
+#include "platform.h"
 #include <functional>
 #include <optional>
 #include <unordered_map>
@@ -23,12 +24,13 @@ struct FileEntry {
 
 void Init(const std::string& baseRoot);
 void InitApp(uint32_t accountId, uint32_t appId);
-std::vector<FileEntry> GetFileList(uint32_t accountId, uint32_t appId);
+// The saves in the cache. *complete: false when some are there but can't be read now.
+std::vector<FileEntry> GetFileList(uint32_t accountId, uint32_t appId, bool* complete = nullptr);
+// nullopt: no such file. An entry without a SHA: it is there, but can't be read now.
 std::optional<FileEntry> GetFileEntry(uint32_t accountId, uint32_t appId, const std::string& filename);
-std::vector<uint8_t> ReadFile(uint32_t accountId, uint32_t appId, const std::string& filename);
-bool WriteFile(uint32_t accountId, uint32_t appId, const std::string& filename, const uint8_t* data, size_t len);
+FileRead ReadFile(uint32_t accountId, uint32_t appId, const std::string& filename,
+                  std::vector<uint8_t>& out);
 bool WriteFileNoIncrement(uint32_t accountId, uint32_t appId, const std::string& filename, const uint8_t* data, size_t len);
-bool DeleteFile(uint32_t accountId, uint32_t appId, const std::string& filename);
 // Atomic compare-and-restore under g_mutex. Returns false if the file was
 // modified concurrently or the IO failed.
 bool RestoreFileIfUnchanged(uint32_t accountId, uint32_t appId,
@@ -43,9 +45,14 @@ bool SetFileTimestamp(uint32_t accountId, uint32_t appId, const std::string& fil
 // dir disappearing between create_directories() and AtomicWriteBinary().
 void CleanupEmptyCacheDirs(uint32_t accountId, uint32_t appId,
                            std::vector<std::string> startDirs);
+// 0 also while it can't be read (IsChangeNumberKnown is false then).
 uint64_t GetChangeNumber(uint32_t accountId, uint32_t appId);
-void SetChangeNumber(uint32_t accountId, uint32_t appId, uint64_t cn);
-uint64_t IncrementChangeNumber(uint32_t accountId, uint32_t appId);
+bool IsChangeNumberKnown(uint32_t accountId, uint32_t appId);
+// Counts at once; returns true when it is on the disk too (see notes.h).
+bool SetChangeNumber(uint32_t accountId, uint32_t appId, uint64_t cn);
+bool IsChangeNumberSaved(uint32_t accountId, uint32_t appId);   // on the disk, too
+// Half-written files of 2.7.0 and 2.7.1, if they were cut short.
+bool IsOldTemporaryFile(const std::string& name);
 std::vector<uint8_t> SHA1(const uint8_t* data, size_t len);
 std::string GetAppPath(uint32_t accountId, uint32_t appId);
 // True iff the user has the app's appmanifest_<appid>.acf in any configured Steam library.

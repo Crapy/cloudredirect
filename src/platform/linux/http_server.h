@@ -29,8 +29,9 @@ bool HasBlob(uint32_t accountId, uint32_t appId, const std::string& filename);
 // Get the size of a stored blob. Returns 0 if not found.
 uint64_t GetBlobSize(uint32_t accountId, uint32_t appId, const std::string& filename);
 
-// Read a stored blob into memory. Returns empty vector if not found.
-std::vector<uint8_t> ReadBlob(uint32_t accountId, uint32_t appId, const std::string& filename);
+// Read a stored blob into memory, to be stored for good. False if there is none, or it can't be read now.
+bool ReadBlob(uint32_t accountId, uint32_t appId, const std::string& filename,
+              std::vector<uint8_t>& out);
 
 // Delete a stored blob. Returns true if it existed and was removed.
 bool DeleteBlob(uint32_t accountId, uint32_t appId, const std::string& filename);

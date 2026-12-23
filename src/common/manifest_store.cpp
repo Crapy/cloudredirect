@@ -4,6 +4,7 @@
 #include "file_util.h"
 #include "json.h"
 #include "log.h"
+#include "notes.h"
 
 #include <filesystem>
 #include <fstream>
@@ -123,8 +124,9 @@ static std::vector<uint8_t> HexToSha(const std::string& hex) {
     return sha;
 }
 
-static Manifest ParseManifestJson(const std::string& json) {
+static Manifest ParseManifestJson(const std::string& json, bool* valid = nullptr) {
     Manifest result;
+    if (valid) *valid = false;
     if (json.empty()) return result;
 
     constexpr size_t MAX_MANIFEST_ENTRIES = 100000;
@@ -149,8 +151,10 @@ static Manifest ParseManifestJson(const std::string& json) {
         if (entry.has("sha"))   me.sha      = HexToSha(entry["sha"].str());
         if (entry.has("ts"))    me.timestamp = (uint64_t)entry["ts"].integer();
         if (entry.has("size"))  me.size     = (uint64_t)entry["size"].integer();
+        if (entry.has("cloud_cn")) me.cloudCn = (uint64_t)entry["cloud_cn"].integer();
         result[filename] = std::move(me);
     }
+    if (valid) *valid = true;
     return result;
 }
 
@@ -161,6 +165,8 @@ static std::string ManifestToJson(const Manifest& manifest) {
         obj.objVal["sha"]  = Json::String(ShaToHex(entry.sha));
         obj.objVal["ts"]   = Json::Number((double)entry.timestamp);
         obj.objVal["size"] = Json::Number((double)entry.size);
+        if (entry.cloudCn != ManifestEntry::kNotRecorded)
+            obj.objVal["cloud_cn"] = Json::Number((double)entry.cloudCn);
         root.objVal[filename] = std::move(obj);
     }
     return Json::Stringify(root);
@@ -196,11 +202,12 @@ static bool SaveManifestImpl(uint32_t accountId, uint32_t appId,
         std::filesystem::create_directories(parentPath, ec);
     }
 
-    if (!FileUtil::AtomicWriteText(localPath, json)) {
+    const bool saved = Notes::Save(localPath, json, /*remember=*/false);
+    SetCachedManifest(accountId, appId, cleanedManifest);   // counts here either way
+    if (!saved) {
         LOG("[ManifestStore] %s app %u: failed to write local manifest", opName, appId);
         return false;
     }
-    SetCachedManifest(accountId, appId, cleanedManifest);
 
     if (g_manifestProvider && g_manifestProvider->IsAuthenticated()) {
         if (uploadMode == ManifestUploadMode::Sync) {
@@ -384,33 +391,31 @@ Manifest LoadLocalManifest(uint32_t accountId, uint32_t appId) {
     return manifest;
 }
 
-bool TryLoadLocalManifest(uint32_t accountId, uint32_t appId, Manifest& outManifest) {
+FileRead ReadLocalManifest(uint32_t accountId, uint32_t appId, Manifest& outManifest) {
     // Check in-memory cache first.
-    if (TryGetCachedManifest(accountId, appId, outManifest)) return true;
+    if (TryGetCachedManifest(accountId, appId, outManifest)) return FileRead::Ok;
 
     outManifest.clear();
-    std::string localPath = ManifestLocalPath(accountId, appId);
-    std::ifstream in(FileUtil::Utf8ToPath(localPath), std::ios::binary);
-    if (!in) return false;
+    std::string json;
+    const FileRead read = Notes::Load(ManifestLocalPath(accountId, appId), json, /*remember=*/false);
+    if (read != FileRead::Ok) return read;
 
-    in.seekg(0, std::ios::end);
-    auto fileSize = in.tellg();
     constexpr size_t MAX_MANIFEST_SIZE = 16 * 1024 * 1024;
-    if (fileSize == std::streampos(-1) || static_cast<size_t>(fileSize) > MAX_MANIFEST_SIZE) {
-        LOG("[ManifestStore] LoadLocalManifest app %u: file too large or unreadable (%lld bytes)",
-            appId, (long long)fileSize);
-        in.close();
-        return false;
+    if (json.size() > MAX_MANIFEST_SIZE) {
+        LOG("[ManifestStore] LoadLocalManifest app %u: file too large (%zu bytes)", appId, json.size());
+        return FileRead::Missing;
     }
-    in.seekg(0);
 
-    std::string json((std::istreambuf_iterator<char>(in)), {});
-    in.close();
-
-    outManifest = ParseManifestJson(json);
+    bool valid = false;
+    outManifest = ParseManifestJson(json, &valid);
+    if (!valid) return FileRead::Missing;
     SetCachedManifest(accountId, appId, outManifest);
     LOG("[ManifestStore] LoadLocalManifest app %u: loaded %zu files", appId, outManifest.size());
-    return true;
+    return FileRead::Ok;
+}
+
+bool TryLoadLocalManifest(uint32_t accountId, uint32_t appId, Manifest& outManifest) {
+    return ReadLocalManifest(accountId, appId, outManifest) == FileRead::Ok;
 }
 
 // Strip CAS SHA leaf: "subdir/file.sav/a1b2c3..." -> "subdir/file.sav"
@@ -423,9 +428,9 @@ static std::string StripCasShaLeaf(const std::string& name) {
     return name;
 }
 
-Manifest BuildManifestFromLocalBlobs(uint32_t accountId, uint32_t appId) {
+Manifest BuildManifestFromLocalBlobs(uint32_t accountId, uint32_t appId, bool* complete) {
     Manifest manifest;
-    auto files = LocalStorage::GetFileList(accountId, appId);
+    auto files = LocalStorage::GetFileList(accountId, appId, complete);
     for (const auto& fe : files) {
         if (CloudIntercept::IsReservedBlobFilename(fe.filename)) continue;
         std::string key = StripCasShaLeaf(fe.filename);
@@ -557,9 +562,7 @@ ManifestRepairStatus RepairCloudManifest(uint32_t accountId, uint32_t appId,
 }
 
 bool UpdateManifestEntry(uint32_t accountId, uint32_t appId,
-                         const std::string& filename,
-                         const std::vector<uint8_t>& sha,
-                         uint64_t timestamp, uint64_t size) {
+                         const std::string& filename, ManifestEntry entry) {
     if (CloudIntercept::IsReservedBlobFilename(filename)) {
         LOG("[ManifestStore] UpdateManifestEntry app %u: rejecting reserved name '%s'",
             appId, filename.c_str());
@@ -570,12 +573,8 @@ bool UpdateManifestEntry(uint32_t accountId, uint32_t appId,
     std::lock_guard<std::mutex> lock(*mtx);
 
     Manifest manifest;
-    TryLoadLocalManifest(accountId, appId, manifest);
+    if (ReadLocalManifest(accountId, appId, manifest) == FileRead::Unreadable) return false;
 
-    ManifestEntry entry;
-    entry.sha = sha;
-    entry.timestamp = timestamp;
-    entry.size = size;
     manifest[filename] = std::move(entry);
 
     return SaveManifestLocal(accountId, appId, manifest);
@@ -587,7 +586,8 @@ bool RemoveManifestEntry(uint32_t accountId, uint32_t appId,
     std::lock_guard<std::mutex> lock(*mtx);
 
     Manifest manifest;
-    if (!TryLoadLocalManifest(accountId, appId, manifest)) return true;
+    const FileRead read = ReadLocalManifest(accountId, appId, manifest);
+    if (read != FileRead::Ok) return read == FileRead::Missing;
 
     auto it = manifest.find(filename);
     if (it == manifest.end()) return true;
@@ -601,22 +601,16 @@ static std::string ManifestSnapshotFilename(uint32_t accountId, uint32_t appId,
         "manifest." + std::to_string(cn) + ".cloudredirect";
 }
 
-static Manifest LoadManifestSnapshotInternal(uint32_t accountId, uint32_t appId,
-                                              uint64_t cn) {
-    std::string path = ManifestSnapshotFilename(accountId, appId, cn);
-    std::ifstream f(FileUtil::Utf8ToPath(path), std::ios::binary);
-    if (!f) return {};
-
-    f.seekg(0, std::ios::end);
-    auto sz = f.tellg();
-    if (sz <= 0 || static_cast<size_t>(sz) > 16 * 1024 * 1024) return {};
-    f.seekg(0);
-    std::string json(static_cast<size_t>(sz), '\0');
-    f.read(json.data(), sz);
-    auto bytesRead = f.gcount();
-    if (bytesRead != static_cast<std::streamsize>(sz))
-        json.resize(static_cast<size_t>(bytesRead));
-    return ParseManifestJson(json);
+// "{}" is one as well: no files at that CN.
+FileRead LoadManifestSnapshot(uint32_t accountId, uint32_t appId, uint64_t cn, Manifest& out) {
+    out.clear();
+    std::string json;
+    const FileRead read = Notes::Load(ManifestSnapshotFilename(accountId, appId, cn), json,
+                                      /*remember=*/false);
+    if (read != FileRead::Ok) return read;
+    if (json.size() < 2 || json.size() > 16 * 1024 * 1024) return FileRead::Missing;
+    out = ParseManifestJson(json);
+    return FileRead::Ok;
 }
 
 static void PruneOldManifestSnapshots(uint32_t accountId, uint32_t appId,
@@ -625,38 +619,40 @@ static void PruneOldManifestSnapshots(uint32_t accountId, uint32_t appId,
     // Only prune the single snapshot that just fell off the retention window
     // instead of iterating from CN=1 (which is O(CN) per save).
     uint64_t toPrune = currentCN - static_cast<uint64_t>(keepCount);
-    std::string path = ManifestSnapshotFilename(accountId, appId, toPrune);
-    std::error_code ec;
-    std::filesystem::remove(FileUtil::Utf8ToPath(path), ec);
+    FileUtil::RemoveFile(ManifestSnapshotFilename(accountId, appId, toPrune));
 }
 
 static constexpr uint64_t kSnapshotsKept = 100;
 
 void SaveManifestSnapshot(uint32_t accountId, uint32_t appId, uint64_t cn) {
-    Manifest manifest = LoadLocalManifest(accountId, appId);
-    std::string json = ManifestToJson(manifest);
-    std::string path = ManifestSnapshotFilename(accountId, appId, cn);
-    if (FileUtil::AtomicWriteText(path, json)) {
-        PruneOldManifestSnapshots(accountId, appId, cn, kSnapshotsKept);
-    } else {
-        LOG("[ManifestStore] SaveManifestSnapshot app %u CN=%llu: write failed, skipping prune",
-            appId, (unsigned long long)cn);
-    }
+    Manifest manifest;
+    if (ReadLocalManifest(accountId, appId, manifest) != FileRead::Unreadable)
+        SaveManifestSnapshot(accountId, appId, cn, manifest);
 }
 
-void RemoveManifestSnapshots(uint32_t accountId, uint32_t appId, uint64_t from, uint64_t to) {
-    if (to > kSnapshotsKept) from = (std::max)(from, to - kSnapshotsKept);
-    for (uint64_t cn = from; cn <= to; ++cn) {
-        std::error_code ec;
-        std::filesystem::remove(
-            FileUtil::Utf8ToPath(ManifestSnapshotFilename(accountId, appId, cn)), ec);
+bool SaveManifestSnapshot(uint32_t accountId, uint32_t appId, uint64_t cn, const Manifest& manifest) {
+    std::string json = ManifestToJson(manifest);
+    std::string path = ManifestSnapshotFilename(accountId, appId, cn);
+    if (Notes::Save(path, json, /*remember=*/false)) {
+        PruneOldManifestSnapshots(accountId, appId, cn, kSnapshotsKept);
+        return true;
     }
+    LOG("[ManifestStore] SaveManifestSnapshot app %u CN=%llu: write failed, skipping prune",
+        appId, (unsigned long long)cn);
+    return false;
+}
+
+bool RemoveManifestSnapshots(uint32_t accountId, uint32_t appId, uint64_t from, uint64_t to) {
+    if (to > kSnapshotsKept) from = (std::max)(from, to - kSnapshotsKept);
+    bool gone = true;
+    for (uint64_t cn = from; cn <= to; ++cn)
+        gone &= Notes::Remove(ManifestSnapshotFilename(accountId, appId, cn), /*remember=*/false);
+    return gone;
 }
 
 bool ManifestSnapshotExists(uint32_t accountId, uint32_t appId, uint64_t cn) {
-    std::error_code ec;
-    return std::filesystem::exists(
-        FileUtil::Utf8ToPath(ManifestSnapshotFilename(accountId, appId, cn)), ec) && !ec;
+    Manifest unused;
+    return LoadManifestSnapshot(accountId, appId, cn, unused) == FileRead::Ok;
 }
 
 ManifestDelta ComputeManifestDelta(uint32_t accountId, uint32_t appId,
@@ -671,20 +667,9 @@ ManifestDelta ComputeManifestDelta(uint32_t accountId, uint32_t appId,
         return delta;  // empty files → caller serves empty delta (0 files)
     }
 
-    bool snapshotExists = ManifestSnapshotExists(accountId, appId, clientCN);
-    Manifest baseline = snapshotExists
-        ? LoadManifestSnapshotInternal(accountId, appId, clientCN)
-        : Manifest{};
-    // Treat corrupt snapshot as missing; empty "{}" is valid.
-    if (snapshotExists && baseline.empty()) {
-        std::string snapPath = ManifestSnapshotFilename(accountId, appId, clientCN);
-        std::error_code szEc;
-        auto snapSize = std::filesystem::file_size(FileUtil::Utf8ToPath(snapPath), szEc);
-        if (szEc || snapSize < 2) {
-            snapshotExists = false;
-        }
-        // or corrupt JSON. If it's "{}", baseline is correctly empty.
-    }
+    Manifest baseline;
+    const bool snapshotExists =
+        LoadManifestSnapshot(accountId, appId, clientCN, baseline) == FileRead::Ok;
     Manifest current;
     if (serverCN == clientCN) {
         if (!snapshotExists) {

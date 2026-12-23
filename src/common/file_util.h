@@ -34,6 +34,14 @@ inline bool AtomicWriteText(const std::string& path, const std::string& content)
     return Platform().AtomicWriteText(path, content);
 }
 
+inline FileRead ReadWholeFile(const std::string& path, std::vector<uint8_t>& out) {
+    return Platform().ReadWholeFile(path, out);
+}
+
+inline bool RemoveFile(const std::string& path) {
+    return Platform().RemoveFile(path);
+}
+
 // Long path support (\\?\ prefix on Windows, no-op on Linux)
 inline std::filesystem::path LongPath(const std::filesystem::path& p) {
 #ifdef _WIN32

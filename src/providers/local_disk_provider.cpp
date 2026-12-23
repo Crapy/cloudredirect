@@ -2,7 +2,6 @@
 #include "file_util.h"
 #include "log.h"
 #include <filesystem>
-#include <fstream>
 
 bool LocalDiskProvider::Init(const std::string& rootPath) {
     // UTF-8; every fs call routes through FileUtil::Utf8ToPath.
@@ -22,6 +21,12 @@ bool LocalDiskProvider::Init(const std::string& rootPath) {
     }
     LOG("[LocalDiskProvider] Initialized at: %s", m_root.c_str());
     return true;
+}
+
+// A network drive that is offline or a disk that was unplugged must not look like an empty cloud.
+bool LocalDiskProvider::IsReachable() const {
+    std::error_code ec;
+    return std::filesystem::is_directory(FileUtil::LongPath(FileUtil::Utf8ToPath(m_root)), ec);
 }
 
 std::string LocalDiskProvider::ToFullPath(const std::string& relPath) const {
@@ -53,6 +58,10 @@ bool LocalDiskProvider::Upload(const std::string& path,
                                const uint8_t* data, size_t len) {
     std::string full = ToFullPath(path);
     if (full.empty()) return false;
+    if (!IsReachable()) {                    // or it would be created anew, on another disk
+        LOG("[LocalDiskProvider] Upload: %s isn't there now", m_root.c_str());
+        return false;
+    }
     auto fullPath = FileUtil::LongPath(FileUtil::Utf8ToPath(full));
     auto parent = fullPath.parent_path();
     // CAS migration: if a legacy flat blob file blocks a directory needed for
@@ -115,23 +124,14 @@ bool LocalDiskProvider::Download(const std::string& path,
                                  std::vector<uint8_t>& outData) {
     std::string full = ToFullPath(path);
     if (full.empty()) return false;
-    const auto file = FileUtil::LongPath(FileUtil::Utf8ToPath(full));
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(file, ec)) return false;   // Linux opens folders too, then throws
-    std::ifstream f(file, std::ios::binary);
-    if (!f) return false;
-    outData.assign(std::istreambuf_iterator<char>(f),
-                   std::istreambuf_iterator<char>());
-    return true;
+    // Whether it is missing or just can't be read now, callers ask CheckExists.
+    return FileUtil::ReadWholeFile(full, outData) == FileRead::Ok;
 }
 
 bool LocalDiskProvider::Remove(const std::string& path) {
     std::string full = ToFullPath(path);
     if (full.empty()) return false;
-    std::error_code ec;
-    std::filesystem::remove(FileUtil::LongPath(FileUtil::Utf8ToPath(full)), ec);
-    // success if removed or never existed
-    return !ec;
+    return FileUtil::RemoveFile(full);
 }
 
 ICloudProvider::ExistsStatus LocalDiskProvider::CheckExists(const std::string& path) {
@@ -141,7 +141,7 @@ ICloudProvider::ExistsStatus LocalDiskProvider::CheckExists(const std::string& p
     auto fsPath = FileUtil::LongPath(FileUtil::Utf8ToPath(full));
     bool exists = std::filesystem::exists(fsPath, ec);
     if (ec) return ExistsStatus::Error;
-    if (!exists) return ExistsStatus::Missing;
+    if (!exists) return IsReachable() ? ExistsStatus::Missing : ExistsStatus::Error;
     bool regular = std::filesystem::is_regular_file(fsPath, ec);
     if (ec) return ExistsStatus::Error;
     return regular ? ExistsStatus::Exists : ExistsStatus::Missing;
@@ -162,7 +162,7 @@ bool LocalDiskProvider::ListChecked(const std::string& prefix, std::vector<FileI
     std::error_code ec;
     auto dirPath = FileUtil::LongPath(FileUtil::Utf8ToPath(dir));
     bool exists = std::filesystem::exists(dirPath, ec);
-    if (ec) return false;
+    if (ec || (!exists && !IsReachable())) return false;
     if (!exists) { if (outComplete) *outComplete = true; return true; }
     bool isDir = std::filesystem::is_directory(dirPath, ec);
     if (ec) return false;

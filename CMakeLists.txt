@@ -650,23 +650,27 @@ if(WIN32 AND EXISTS "${CMAKE_SOURCE_DIR}/tests/save_snapshots_tests.cpp")
         set_tests_properties(${_cr_test} PROPERTIES TIMEOUT 120)
     endforeach()
 
-    # The Cloud RPC handlers over the same objects: failed uploads must arrive later.
-    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/failed_upload_recovery_tests.cpp")
-        add_executable(failed_upload_recovery_tests
-            tests/failed_upload_recovery_tests.cpp ${_cr_win_snapshot_test_sources}
+    # The Cloud RPC handlers over the same objects: failed uploads must arrive later, and
+    # nothing that goes wrong on the way may cost a save.
+    foreach(_cr_test failed_upload_recovery_tests random_stories_tests)
+        if(NOT EXISTS "${CMAKE_SOURCE_DIR}/tests/${_cr_test}.cpp")
+            continue()
+        endif()
+        add_executable(${_cr_test}
+            tests/${_cr_test}.cpp ${_cr_win_snapshot_test_sources}
             src/common/rpc_handlers.cpp src/common/batch_tracker.cpp src/common/batch_merge.cpp
-            src/common/remotecache_repair.cpp src/common/protobuf.cpp)
-        target_include_directories(failed_upload_recovery_tests PRIVATE
-            src/common src/providers src/platform/win)
-        target_compile_definitions(failed_upload_recovery_tests PRIVATE CLOUDREDIRECT_TESTING
-            MINIZ_NO_STDIO CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
-        target_compile_options(failed_upload_recovery_tests PRIVATE /UNDEBUG)
-        target_link_libraries(failed_upload_recovery_tests PRIVATE
+            src/common/remotecache_repair.cpp src/common/protobuf.cpp
+            src/platform/win/http_server.cpp)
+        target_include_directories(${_cr_test} PRIVATE src/common src/providers src/platform/win)
+        target_compile_definitions(${_cr_test} PRIVATE CLOUDREDIRECT_TESTING MINIZ_NO_STDIO
+            CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
+        target_compile_options(${_cr_test} PRIVATE /UNDEBUG)
+        target_link_libraries(${_cr_test} PRIVATE
             Shlwapi Advapi32 ws2_32 winhttp Crypt32 Shell32 Ole32 Psapi)
-        add_test(NAME failed_upload_recovery_tests COMMAND failed_upload_recovery_tests)
+        add_test(NAME ${_cr_test} COMMAND ${_cr_test})
         # Thousands of small writes: takes minutes on a machine with a slow disk.
-        set_tests_properties(failed_upload_recovery_tests PROPERTIES TIMEOUT 600)
-    endif()
+        set_tests_properties(${_cr_test} PROPERTIES TIMEOUT 600)
+    endforeach()
 endif()
 
 if(UNIX AND TARGET CloudRedirect::NativeHttp AND
@@ -733,26 +737,28 @@ if(UNIX AND TARGET CloudRedirect::NativeHttp AND
         set_tests_properties(cloud_work_queue_shutdown_tests PROPERTIES TIMEOUT 120)
     endif()
 
-    # The Cloud RPC handlers over the same objects: failed uploads must arrive later.
-    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/failed_upload_recovery_tests.cpp")
-        get_target_property(_cr_recovery_test_sources save_snapshots_tests SOURCES)
-        list(REMOVE_ITEM _cr_recovery_test_sources tests/save_snapshots_tests.cpp)
-        add_executable(failed_upload_recovery_tests
-            tests/failed_upload_recovery_tests.cpp ${_cr_recovery_test_sources}
+    # The Cloud RPC handlers over the same objects: failed uploads must arrive later, and
+    # nothing that goes wrong on the way may cost a save.
+    get_target_property(_cr_recovery_test_sources save_snapshots_tests SOURCES)
+    list(REMOVE_ITEM _cr_recovery_test_sources tests/save_snapshots_tests.cpp)
+    foreach(_cr_test failed_upload_recovery_tests random_stories_tests)
+        if(NOT EXISTS "${CMAKE_SOURCE_DIR}/tests/${_cr_test}.cpp")
+            continue()
+        endif()
+        add_executable(${_cr_test}
+            tests/${_cr_test}.cpp ${_cr_recovery_test_sources}
             src/common/rpc_handlers.cpp src/common/batch_tracker.cpp src/common/batch_merge.cpp
-            src/common/remotecache_repair.cpp src/common/protobuf.cpp)
-        target_include_directories(failed_upload_recovery_tests PRIVATE
-            src/common src/providers src/platform/linux)
-        target_compile_definitions(failed_upload_recovery_tests PRIVATE CLOUDREDIRECT_TESTING
-            MINIZ_NO_STDIO _GLIBCXX_USE_CXX11_ABI=0 _FILE_OFFSET_BITS=64
-            CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
-        target_compile_options(failed_upload_recovery_tests PRIVATE -UNDEBUG)
-        target_link_libraries(failed_upload_recovery_tests PRIVATE
-            CloudRedirect::NativeHttp pthread dl)
-        add_test(NAME failed_upload_recovery_tests COMMAND failed_upload_recovery_tests)
+            src/common/remotecache_repair.cpp src/common/protobuf.cpp
+            src/platform/linux/http_server.cpp)
+        target_include_directories(${_cr_test} PRIVATE src/common src/providers src/platform/linux)
+        target_compile_definitions(${_cr_test} PRIVATE CLOUDREDIRECT_TESTING MINIZ_NO_STDIO
+            _GLIBCXX_USE_CXX11_ABI=0 _FILE_OFFSET_BITS=64 CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
+        target_compile_options(${_cr_test} PRIVATE -UNDEBUG)
+        target_link_libraries(${_cr_test} PRIVATE CloudRedirect::NativeHttp pthread dl)
+        add_test(NAME ${_cr_test} COMMAND ${_cr_test})
         # Thousands of small writes: takes minutes on a machine with a slow disk.
-        set_tests_properties(failed_upload_recovery_tests PROPERTIES TIMEOUT 600)
-    endif()
+        set_tests_properties(${_cr_test} PROPERTIES TIMEOUT 600)
+    endforeach()
 endif()
 
 if(UNIX AND EXISTS "${CMAKE_SOURCE_DIR}/tests/linux64_account_context_tests.cpp")

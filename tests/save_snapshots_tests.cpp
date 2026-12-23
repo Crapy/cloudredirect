@@ -35,6 +35,12 @@ static int g_failures = 0;
 
 namespace {
 
+std::vector<uint8_t> CachedCopy(uint32_t account, uint32_t app, const std::string& name) {
+    std::vector<uint8_t> bytes;
+    LocalStorage::ReadFile(account, app, name, bytes);
+    return bytes;
+}
+
 constexpr uint32_t kAccount = 4242;
 
 fs::path g_tmp;
@@ -398,8 +404,8 @@ void TestEndToEndRestoreAndUndo() {
     std::vector<uint8_t> blob;
     CHECK(CloudStorage::DownloadBlobBySha(kAccount, app, "a", Sha("a1"), blob) == CloudStorage::BlobFetch::Ok);
 
-    CHECK(Str(LocalStorage::ReadFile(kAccount, app, "a")) == "a1");
-    CHECK(Str(LocalStorage::ReadFile(kAccount, app, "b")) == "b1");
+    CHECK(Str(CachedCopy(kAccount, app, "a")) == "a1");
+    CHECK(Str(CachedCopy(kAccount, app, "b")) == "b1");
     CHECK(!LocalStorage::GetFileEntry(kAccount, app, "c").has_value());
     CHECK(LocalStorage::GetChangeNumber(kAccount, app) == 3);
     CHECK(CloudStorage::ManifestSnapshotExists(kAccount, app, 3));
@@ -436,7 +442,28 @@ void TestEndToEndRestoreAndUndo() {
     CHECK(undo.ok && undo.newCn == 4);
     auto back = CloudState(app);
     CHECK(back.files.size() == 2 && back.files.count("c") && back.files["a"].sha == Sha("a2"));
-    CHECK(Str(LocalStorage::ReadFile(kAccount, app, "c")) == "c1");
+    CHECK(Str(CachedCopy(kAccount, app, "c")) == "c1");
+}
+
+// A file in the cloud that no list has can be another device's, which is about to publish.
+void TestCleanUpLeavesRecentFiles() {
+    const uint32_t app = 26;
+    InitApp(app);
+    Commit(app, {{"a", "a1"}}, 1);
+    const auto store = [&](const std::string& content, int minutesAgo) {
+        const fs::path blob = g_tmp / "provider" / std::to_string(kAccount) / std::to_string(app) /
+                              "blobs" / "a" / SS::ShaToHex(Sha(content));
+        std::ofstream(blob, std::ios::binary) << content;
+        fs::last_write_time(blob, fs::file_time_type::clock::now() - std::chrono::minutes(minutesAgo));
+        return blob;
+    };
+    const fs::path recent = store("being uploaded", 50), old = store("left over", 70);
+    CloudStorage::SetOrphanMinAgeForTesting(60 * 60);
+    Commit(app, {{"a", "a2"}}, 2);
+    CHECK(fs::exists(recent) && !fs::exists(old));
+    CloudStorage::SetOrphanMinAgeForTesting(0);
+    Commit(app, {{"a", "a3"}}, 3);
+    CHECK(!fs::exists(recent));
 }
 
 void TestOfflineCommitCapture() {
@@ -486,7 +513,7 @@ void TestLocalOnlyRestore() {
           reinterpret_cast<const uint8_t*>(v2.data()), v2.size()));
     auto r = SS::Restore(kAccount, app, id, {});
     CHECK(r.ok && r.localOnly && r.newCn == 6);
-    CHECK(Str(LocalStorage::ReadFile(kAccount, app, "s")) == v1);
+    CHECK(Str(CachedCopy(kAccount, app, "s")) == v1);
     CHECK(LocalStorage::GetChangeNumber(kAccount, app) == 6);
     CHECK(!r.preRestoreIds.empty());
 }
@@ -513,6 +540,7 @@ int main() {
     CloudStorage::Init(g_crRoot, std::move(provider));
     SS::Init(g_crRoot, 3);
     SS::SetSweepGraceSecondsForTesting(0);
+    CloudStorage::SetOrphanMinAgeForTesting(0);
 
     TestCaptureRoundTrip();
     TestDedupAndDuplicateSkip();
@@ -523,6 +551,7 @@ int main() {
     TestThinCacheCaptureDownloads();
     TestOtherDeviceStateSurvivesGc();
     TestEndToEndRestoreAndUndo();
+    TestCleanUpLeavesRecentFiles();
     TestOfflineCommitCapture();
     TestLocalOnlyRestore();
 

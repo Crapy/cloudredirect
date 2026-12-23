@@ -2,6 +2,7 @@
 
 #include "cloud_provider_base.h"
 #include "log.h"
+#include "platform.h"
 
 #include <fstream>
 #include <filesystem>
@@ -181,23 +182,7 @@ static bool WriteTokenFileFallback(const std::string& path, const std::string& j
     std::error_code ec;
     std::filesystem::create_directories(parent, ec);
 
-    std::string tempPath = path + ".tmp";
-    int fd = open(tempPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return false;
-
-    size_t written = 0;
-    while (written < json.size()) {
-        ssize_t n = write(fd, json.data() + written, json.size() - written);
-        if (n < 0) { ::close(fd); unlink(tempPath.c_str()); return false; }
-        written += n;
-    }
-    ::close(fd);
-
-    if (rename(tempPath.c_str(), path.c_str()) != 0) {
-        unlink(tempPath.c_str());
-        return false;
-    }
-    return true;
+    return Platform().AtomicWriteText(path, json);
 }
 
 // ── LinuxTokenStore ────────────────────────────────────────────────────

@@ -114,7 +114,10 @@ be undone.
   sends it later by itself: the next time Steam checks the game, for example when
   you start it, or together with the game's next save. If another device saves
   first, that save wins and is downloaded here; this device's save remains as a
-  "Not uploaded yet" snapshot that you can restore.
+  "Not uploaded yet" snapshot that you can restore. The same goes if Steam, the
+  computer or the disk fails halfway. While another program keeps CloudRedirect's
+  own files in use, or the disk is full, Steam can say that it couldn't sync: your
+  saves stay as they are, and are synced once that is over.
 - **Where:** in `snapshots/` next to the local save cache
   (`~/.config/CloudRedirect/snapshots` on Linux, `<Steam>\cloud_redirect\snapshots`
   on Windows). Identical files are stored once. Snapshots are local to the

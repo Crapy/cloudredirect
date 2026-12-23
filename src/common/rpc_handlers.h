@@ -48,6 +48,7 @@ struct RpcResult {
 void InstallCatchUpPublishOnFetch();
 #ifdef CLOUDREDIRECT_TESTING
 void SetPublishTimingForTesting(int retryDelayMs, int catchUpIntervalMs);
+void SetChangelistFetchMsForTesting(int ms);
 #endif
 
 RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqBody);

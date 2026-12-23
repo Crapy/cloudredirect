@@ -2,7 +2,7 @@
 // Shared file utilities: atomic writes, path traversal validation.
 
 #include "path_util.h"
-#include "replace_file.h"
+#include "platform.h"
 #include <string>
 #include <fstream>
 #include <filesystem>
@@ -157,87 +157,16 @@ inline bool IsPathRedirectingReparsePoint(const std::string& path) {
     }
 }
 
-// Write to tmp, FlushFileBuffers, then atomic rename over the target.
-// FlushFileBuffers is required: a same-volume rename is metadata-only and
-// MOVEFILE_WRITE_THROUGH only flushes when the move actually copies.
-// lastError receives GetLastError() on failure (0 on success) for diagnostics.
-inline bool WriteFlushAndRename(const std::filesystem::path& pathFs,
-                                const std::filesystem::path& tmpPathFs,
-                                const void* data, size_t len,
-                                DWORD* lastError = nullptr) {
-    if (lastError) *lastError = 0;
-
-    HANDLE h = CreateFileW(tmpPathFs.c_str(),
-                           GENERIC_WRITE,
-                           0,
-                           nullptr,
-                           CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL,
-                           nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        if (lastError) *lastError = GetLastError();
-        return false;
-    }
-
-    const char* p = static_cast<const char*>(data);
-    size_t remaining = len;
-    while (remaining > 0) {
-        DWORD chunk = remaining > 0x40000000u
-                          ? 0x40000000u
-                          : static_cast<DWORD>(remaining);
-        DWORD written = 0;
-        if (!WriteFile(h, p, chunk, &written, nullptr) || written == 0) {
-            if (lastError) *lastError = GetLastError();
-            CloseHandle(h);
-            std::error_code ec;
-            std::filesystem::remove(tmpPathFs, ec);
-            return false;
-        }
-        p += written;
-        remaining -= written;
-    }
-
-    if (!FlushFileBuffers(h)) {
-        if (lastError) *lastError = GetLastError();
-        CloseHandle(h);
-        std::error_code ec;
-        std::filesystem::remove(tmpPathFs, ec);
-        return false;
-    }
-
-    if (!CloseHandle(h)) {
-        if (lastError) *lastError = GetLastError();
-        std::error_code ec;
-        std::filesystem::remove(tmpPathFs, ec);
-        return false;
-    }
-
-    if (!ReplaceFileWhenFree(tmpPathFs, pathFs)) {
-        if (lastError) *lastError = GetLastError();
-        std::error_code ec;
-        std::filesystem::remove(tmpPathFs, ec);
-        return false;
-    }
-    return true;
-}
-
+// See platform.h. lastError receives GetLastError() on failure (0 on success).
 inline bool AtomicWriteBinary(const std::string& path, const void* data, size_t len,
                               DWORD* lastError = nullptr) {
-    static std::atomic<uint32_t> s_seq{0};
-    auto pathFs = LongPath(Utf8ToPath(path));
-    std::string tmpSuffix = ".tmp." + std::to_string(GetCurrentThreadId()) + "." + std::to_string(s_seq.fetch_add(1, std::memory_order_relaxed));
-    auto tmpPathFs = LongPath(Utf8ToPath(path + tmpSuffix));
-    if (pathFs.empty() || tmpPathFs.empty()) return false;
-    return WriteFlushAndRename(pathFs, tmpPathFs, data, len, lastError);
+    const bool written = Platform().AtomicWriteBinary(path, data, len);
+    if (lastError) *lastError = written ? 0 : GetLastError();
+    return written;
 }
 
 inline bool AtomicWriteText(const std::string& path, const std::string& content) {
-    static std::atomic<uint32_t> s_seq{0};
-    auto pathFs = LongPath(Utf8ToPath(path));
-    std::string tmpSuffix = ".tmp." + std::to_string(GetCurrentThreadId()) + "." + std::to_string(s_seq.fetch_add(1, std::memory_order_relaxed));
-    auto tmpPathFs = LongPath(Utf8ToPath(path + tmpSuffix));
-    if (pathFs.empty() || tmpPathFs.empty()) return false;
-    return WriteFlushAndRename(pathFs, tmpPathFs, content.data(), content.size());
+    return Platform().AtomicWriteText(path, content);
 }
 
 } // namespace FileUtil

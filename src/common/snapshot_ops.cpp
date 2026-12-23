@@ -9,13 +9,16 @@
 #include "local_storage.h"
 #include "log.h"
 #include "manifest_store.h"
+#include "notes.h"
 #include "pending_ops_journal.h"
 #include "token_store.h"
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <ctime>
 #include <filesystem>
+#include <thread>
 #include <unordered_set>
 
 namespace fs = std::filesystem;
@@ -38,21 +41,28 @@ ContentSource CacheThenCloudSource(uint32_t accountId, uint32_t appId) {
     return [accountId, appId](const std::string& name, const FileRef& ref,
                               std::vector<uint8_t>& out) -> Fetch {
         if (CloudStorage::IsShuttingDown()) return Fetch::Error;
-        std::vector<uint8_t> local = LocalStorage::ReadFile(accountId, appId, name);
-        if (FileUtil::SHA1(local.data(), local.size()) == ref.sha) {
+        std::vector<uint8_t> local;
+        const FileRead read = LocalStorage::ReadFile(accountId, appId, name, local);
+        if (read == FileRead::Ok && FileUtil::SHA1(local.data(), local.size()) == ref.sha) {
             out = std::move(local);
             return Fetch::Ok;
         }
-        if (!CloudStorage::IsCloudActive()) return Fetch::Error;
-        return FromBlobFetch(CloudStorage::DownloadBlobBySha(accountId, appId, name, ref.sha, out));
+        const Fetch there = CloudStorage::IsCloudActive()
+            ? FromBlobFetch(CloudStorage::DownloadBlobBySha(accountId, appId, name, ref.sha, out))
+            : Fetch::Error;
+        // The cached copy may be the only one: don't give up on it.
+        return there != Fetch::Ok && read == FileRead::Unreadable ? Fetch::Busy : there;
     };
 }
 
 ContentSource CacheOnlySource(uint32_t accountId, uint32_t appId) {
     return [accountId, appId](const std::string& name, const FileRef& ref,
                               std::vector<uint8_t>& out) -> Fetch {
-        std::vector<uint8_t> local = LocalStorage::ReadFile(accountId, appId, name);
-        if (FileUtil::SHA1(local.data(), local.size()) != ref.sha) return Fetch::Error;
+        std::vector<uint8_t> local;
+        const FileRead read = LocalStorage::ReadFile(accountId, appId, name, local);
+        if (read == FileRead::Unreadable) return Fetch::Busy;
+        if (read != FileRead::Ok || FileUtil::SHA1(local.data(), local.size()) != ref.sha)
+            return Fetch::Error;
         out = std::move(local);
         return Fetch::Ok;
     };
@@ -80,22 +90,6 @@ void AttachLocalFileTokens(uint32_t accountId, uint32_t appId, FileMap& files) {
     }
 }
 
-// Leftover temp files from atomic writes: "<name>.tmp" or "<name>.tmp.<n>.<n>".
-bool IsTempLeftover(const std::string& name) {
-    const std::string tmp = ".tmp";
-    if (name.size() >= tmp.size() && name.compare(name.size() - tmp.size(), tmp.size(), tmp) == 0)
-        return true;
-    size_t pos = name.rfind(".tmp.");
-    if (pos == std::string::npos) return false;
-    std::string rest = name.substr(pos + 5);
-    size_t dot = rest.find('.');
-    if (dot == std::string::npos || dot == 0 || dot + 1 >= rest.size()) return false;
-    auto digits = [](const std::string& s) {
-        return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos;
-    };
-    return digits(rest.substr(0, dot)) && digits(rest.substr(dot + 1));
-}
-
 FileMap FilesFromState(const CloudStorage::CloudAppState& state) {
     FileMap files;
     for (const auto& [name, fe] : state.files) {
@@ -111,12 +105,12 @@ FileMap FilesFromState(const CloudStorage::CloudAppState& state) {
 }
 
 // Every save file in the cache right now, with the manifest's timestamps where
-// the manifest still describes the same content.
-FileMap LocalCacheFiles(uint32_t accountId, uint32_t appId) {
+// the manifest still describes the same content. *complete: false when some can't be read now.
+FileMap LocalCacheFiles(uint32_t accountId, uint32_t appId, bool* complete = nullptr) {
     FileMap files;
     auto manifest = CloudStorage::LoadLocalManifest(accountId, appId);
-    for (auto& fe : LocalStorage::GetFileList(accountId, appId)) {
-        if (IsTempLeftover(fe.filename) || !IsSafeSaveName(fe.filename)) continue;
+    for (auto& fe : LocalStorage::GetFileList(accountId, appId, complete)) {
+        if (!IsSafeSaveName(fe.filename)) continue;
         FileRef ref;
         ref.sha = fe.sha;
         ref.size = fe.rawSize;
@@ -198,17 +192,25 @@ CaptureResult CaptureLocalCache(uint32_t accountId, uint32_t appId, Kind kind,
     req.kind = kind;
     req.cn = LocalStorage::GetChangeNumber(accountId, appId);
     req.label = label;
-    req.files = LocalCacheFiles(accountId, appId);
+    bool complete = false;
+    req.files = LocalCacheFiles(accountId, appId, &complete);
+    if (!complete) {
+        CaptureResult r;
+        r.error = "some of this device's save files can't be read now";
+        r.notNow = true;
+        return r;
+    }
     AttachLocalFileTokens(accountId, appId, req.files);
     req.rootTokens = LocalRootTokens(accountId, appId);
     req.skipIfSameAsNewest = skipIfSameAsNewest;
     return Capture(accountId, appId, req, CacheOnlySource(accountId, appId));
 }
 
-void CaptureAfterPublish(uint32_t accountId, uint32_t appId,
+bool CaptureAfterPublish(uint32_t accountId, uint32_t appId,
                          const CloudStorage::CloudAppState& base,
                          const CloudStorage::CloudAppState& published) {
-    if (!IsInitialized() || KeepAuto() == 0) return;
+    if (!IsInitialized() || KeepAuto() == 0) return true;
+    bool baseIsKept = true;
     // The state this publish replaced; GC is about to delete its blobs. Usually
     // already captured by this device; otherwise it is another device's save. (By its
     // files: a save of this device that never got there can have the same CN.)
@@ -216,9 +218,11 @@ void CaptureAfterPublish(uint32_t accountId, uint32_t appId,
         !HasSnapshotOf(accountId, appId, FilesFromState(base))) {
         auto r = CaptureCloudState(accountId, appId, base, Kind::Cloud, "",
                                    /*allowMissing=*/true, /*skipIfSameAsNewest=*/true);
-        if (!r.ok)
+        if (!r.ok) {
             LOG("[Snapshots] app %u: could not keep replaced cloud state CN %llu: %s",
                 appId, (unsigned long long)base.cn, r.error.c_str());
+            baseIsKept = r.droppedMissing.size() == base.files.size();   // nothing left to keep
+        }
     }
     if (!published.files.empty()) {
         auto r = CaptureCloudState(accountId, appId, published, Kind::Auto, "",
@@ -230,6 +234,7 @@ void CaptureAfterPublish(uint32_t accountId, uint32_t appId,
             LOG("[Snapshots] app %u: %s had no content in the cloud; left out", appId, name.c_str());
     }
     PruneAuto(accountId, appId, KeepAuto());
+    return baseIsKept;
 }
 
 bool CaptureCommittedOffline(uint32_t accountId, uint32_t appId, const OfflineBatch& batch) {
@@ -246,7 +251,10 @@ bool CaptureCommittedOffline(uint32_t accountId, uint32_t appId, const OfflineBa
         }
     }
     if (!haveBase) {
-        for (const auto& [name, me] : CloudStorage::LoadLocalManifest(accountId, appId)) {
+        CloudStorage::Manifest manifest;
+        if (CloudStorage::ReadLocalManifest(accountId, appId, manifest) == FileRead::Unreadable)
+            return false;
+        for (const auto& [name, me] : manifest) {
             FileRef ref;
             ref.sha = me.sha;
             ref.size = me.size;
@@ -271,6 +279,7 @@ bool CaptureCommittedOffline(uint32_t accountId, uint32_t appId, const OfflineBa
         } else {
             auto entry = LocalStorage::GetFileEntry(accountId, appId, name);
             if (!entry) continue;
+            if (entry->sha.empty()) return false;     // can't be read now
             ref.sha = entry->sha;
             ref.size = entry->rawSize;
             ref.timestamp = entry->timestamp;
@@ -291,7 +300,7 @@ bool CaptureCommittedOffline(uint32_t accountId, uint32_t appId, const OfflineBa
     req.rootTokens = LocalRootTokens(accountId, appId);
     req.allowMissing = true;
     auto r = Capture(accountId, appId, req, CacheThenCloudSource(accountId, appId));
-    if (!r.ok && !r.cannotStore) {
+    if (!r.ok && !r.notNow) {
         req.allowUnreadable = true;   // better than none
         r = Capture(accountId, appId, req, CacheThenCloudSource(accountId, appId));
     }
@@ -299,7 +308,7 @@ bool CaptureCommittedOffline(uint32_t accountId, uint32_t appId, const OfflineBa
         LOG("[Snapshots] app %u: offline snapshot of CN %llu failed: %s",
             appId, (unsigned long long)batch.cn, r.error.c_str());
     PruneAuto(accountId, appId, KeepAuto());
-    return !r.cannotStore;
+    return !r.notNow;
 }
 
 RestoreResult Restore(uint32_t accountId, uint32_t appId, const std::string& id,
@@ -351,7 +360,12 @@ RestoreResult Restore(uint32_t accountId, uint32_t appId, const std::string& id,
         r.sessionActiveElsewhere = base.hasActiveSession();
     } else {
         // Local-only: the files in the cache are the current save.
-        for (const auto& [name, ref] : LocalCacheFiles(accountId, appId)) {
+        bool complete = false;
+        const FileMap cached = LocalCacheFiles(accountId, appId, &complete);
+        if (!complete)
+            return fail("local_unavailable",
+                        "Some of this device's save files are in use right now; try again");
+        for (const auto& [name, ref] : cached) {
             CloudStorage::FileEntry fe;
             fe.sha = ref.sha;
             fe.timestamp = ref.timestamp;
@@ -361,6 +375,13 @@ RestoreResult Restore(uint32_t accountId, uint32_t appId, const std::string& id,
     }
     r.prevCloudCn = base.cn;
     r.prevLocalCn = LocalStorage::GetChangeNumber(accountId, appId);
+    // Steam has the number of the last upload, even if that was cut short.
+    if (!LocalStorage::IsChangeNumberKnown(accountId, appId) ||
+        !PendingOpsJournal::IsReadable(accountId, appId))
+        return fail("local_unavailable",
+                    "CloudRedirect's notes on this game are in use right now; try again");
+    if (const auto cutOff = PendingOpsJournal::InterruptedUpload(accountId, appId))
+        r.prevLocalCn = (std::max)(r.prevLocalCn, cutOff->cn);
 
     // 2. Diff and the new change number (above anything Steam may have seen).
     for (const auto& [name, ref] : snap.files) {
@@ -391,7 +412,11 @@ RestoreResult Restore(uint32_t accountId, uint32_t appId, const std::string& id,
         if (Load(accountId, appId, c.id, pre)) cloudPreFiles = std::move(pre.files);
     }
     {
-        FileMap localFiles = LocalCacheFiles(accountId, appId);
+        bool complete = false;
+        FileMap localFiles = LocalCacheFiles(accountId, appId, &complete);
+        if (!complete)
+            return fail("local_unavailable",
+                        "Some of this device's save files are in use right now; try again");
         if (!localFiles.empty() && !SameFiles(localFiles, cloudPreFiles)) {
             auto l = CaptureLocalCache(accountId, appId, Kind::PreRestore,
                                        "Before restore (this device)", /*skipIfSameAsNewest=*/false);
@@ -461,7 +486,6 @@ RestoreResult Restore(uint32_t accountId, uint32_t appId, const std::string& id,
         for (const auto& [name, ref] : restored) keep.insert(FoldName(name));
         std::unordered_map<std::string, std::vector<uint8_t>> cacheShas;
         for (auto& fe : LocalStorage::GetFileList(accountId, appId)) {
-            if (IsTempLeftover(fe.filename)) continue;
             if (!keep.count(FoldName(fe.filename))) {
                 if (!CloudStorage::DeleteBlobStaged(accountId, appId, fe.filename))
                     r.warnings.push_back("Couldn't remove " + fe.filename + " from this device's cache");
@@ -477,6 +501,9 @@ RestoreResult Restore(uint32_t accountId, uint32_t appId, const std::string& id,
                     !LocalStorage::WriteFileNoIncrement(accountId, appId, name,
                                                         data.empty() ? nullptr : data.data(),
                                                         data.size())) {
+                    if (!cloud)
+                        return fail("local_write_failed", "Couldn't write " + name +
+                                    "; the save from before is still among the snapshots");
                     r.warnings.push_back("Couldn't write " + name + " to this device's cache");
                     continue;
                 }
@@ -505,12 +532,13 @@ RestoreResult Restore(uint32_t accountId, uint32_t appId, const std::string& id,
             me.sha = ref.sha;
             me.timestamp = ref.timestamp;
             me.size = ref.size;
+            if (cloud) me.cloudCn = r.newCn;
             manifest.emplace(name, std::move(me));
         }
         if (!CloudStorage::SaveManifestLocal(accountId, appId, manifest))
             r.warnings.push_back("Couldn't save this device's manifest");
         LocalStorage::SetChangeNumber(accountId, appId, r.newCn);
-        if (LocalStorage::GetChangeNumber(accountId, appId) != r.newCn)
+        if (!LocalStorage::IsChangeNumberSaved(accountId, appId))
             r.warnings.push_back("Couldn't save this device's change number");
         // Steam diffs its last-seen change number against this new one: the
         // restored files download, files not in the snapshot are deleted.
@@ -520,10 +548,17 @@ RestoreResult Restore(uint32_t accountId, uint32_t appId, const std::string& id,
         // Nor may a save that is still waiting for the cloud, or a file held back as
         // outdated, stand in the way of what was just restored.
         for (const char* file : {CloudIntercept::kPendingPublishFilename,
-                                 CloudIntercept::kOutdatedCopiesFilename}) {
-            std::error_code ec;
-            fs::remove(FileUtil::Utf8ToPath(LocalStorage::GetAppPath(accountId, appId) + file), ec);
+                                 CloudIntercept::kOutdatedCopiesFilename})
+            Notes::Remove(LocalStorage::GetAppPath(accountId, appId) + file);
+        // Nobody else would do it once this program has ended.
+        bool settled = Notes::CatchUp();
+        for (int i = 0; i < 5 && !settled; ++i) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            settled = Notes::CatchUp();
         }
+        if (!settled)
+            r.warnings.push_back("Something keeps this device's list of saves in use; if the game "
+                                 "doesn't get the restored save, restore it again");
     }
 
     // The restored state is the newest save now.

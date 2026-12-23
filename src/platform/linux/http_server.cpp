@@ -1,5 +1,6 @@
 #include "http_server.h"
 #include "file_util.h"
+#include "platform.h"
 #include "cloud_storage.h"
 #include "cloud_provider.h"
 #include "log.h"
@@ -494,7 +495,7 @@ static void HandleConnection(int clientFd) {
         }
         
         size_t storedSize = bodyData.size();
-        if (!FileUtil::AtomicWriteBinary(filePath, bodyData.data(), bodyData.size())) {
+        if (!Platform().AtomicWriteBinary(filePath, bodyData.data(), bodyData.size())) {
             LOG("[HttpServer] PUT %s -> disk write failed, holding %zu bytes in memory",
                 path.c_str(), storedSize);
             std::lock_guard<std::mutex> lk(g_memBlobMtx);
@@ -727,31 +728,21 @@ uint64_t GetBlobSize(uint32_t accountId, uint32_t appId, const std::string& file
     return ec ? 0 : sz;
 }
 
-std::vector<uint8_t> ReadBlob(uint32_t accountId, uint32_t appId, const std::string& filename) {
+bool ReadBlob(uint32_t accountId, uint32_t appId, const std::string& filename,
+              std::vector<uint8_t>& out) {
+    out.clear();
+    const std::string path = BlobPath(accountId, appId, filename);
+    if (!FileUtil::IsPathWithin(g_blobRoot, path)) return false;
     {
         std::lock_guard<std::mutex> lk(g_memBlobMtx);
         auto it = g_memBlobs.find({accountId, appId, filename});
         if (it != g_memBlobs.end()) {
-            std::vector<uint8_t> data = it->second;  // copy out
-            // Retry disk write now that the lock is likely released.
-            std::string blobPath = BlobPath(accountId, appId, filename);
-            if (FileUtil::AtomicWriteBinary(blobPath, data.data(), data.size())) {
-                g_memBlobs.erase(it);
-            }
-            return data;
+            out = std::move(it->second);   // the caller stores it
+            g_memBlobs.erase(it);
+            return true;
         }
     }
-    std::string path = BlobPath(accountId, appId, filename);
-    if (!FileUtil::IsPathWithin(g_blobRoot, path)) return {};
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return {};
-    auto size = f.tellg();
-    if (size == std::streampos(-1) || size <= 0) return {};
-    std::vector<uint8_t> buf(static_cast<size_t>(size));
-    f.seekg(0);
-    if (!f) return {};
-    f.read(reinterpret_cast<char*>(buf.data()), size);
-    return buf;
+    return Platform().ReadWholeFile(path, out) == FileRead::Ok;
 }
 
 bool DeleteBlob(uint32_t accountId, uint32_t appId, const std::string& filename) {
@@ -761,8 +752,7 @@ bool DeleteBlob(uint32_t accountId, uint32_t appId, const std::string& filename)
     }
     std::string path = BlobPath(accountId, appId, filename);
     if (!FileUtil::IsPathWithin(g_blobRoot, path)) return false;
-    std::error_code ec;
-    return std::filesystem::remove(path, ec);
+    return Platform().RemoveFile(path, /*patient=*/false);   // the store waits for it if need be
 }
 
 } // namespace HttpServer

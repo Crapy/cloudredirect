@@ -13,6 +13,7 @@
 #include "app_state.h"
 #include "cloud_storage.h"
 #include "coop_yield.h"
+#include "notes.h"
 #include "pending_ops_journal.h"
 #include "file_util.h"
 #include "remotecache_repair.h"
@@ -23,6 +24,7 @@
 #include "json.h"
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -49,7 +51,12 @@ namespace CloudIntercept {
 // Defined with the publish helpers before HandleCompleteBatch.
 void MaybeStartCatchUpPublish(uint32_t accountId, uint32_t appId,
                               uint64_t localCN, uint64_t cloudCN);
+static bool NoteCutOffUpload(uint32_t accountId, uint32_t appId,
+                             const CloudStorage::Manifest* cloud, bool batchStarts = false);
 namespace {  // defined with the publish helpers below
+static std::string PendingPublishPath(uint32_t accountId, uint32_t appId);
+static bool IsPendingPublishKnown(uint32_t accountId, uint32_t appId);
+static std::string OutdatedCopiesPath(uint32_t accountId, uint32_t appId);
 static bool HasPendingPublishFor(uint32_t accountId, uint32_t appId, uint64_t cn);
 static uint64_t OwnPublishedCN(uint32_t accountId, uint32_t appId);
 static uint64_t LastSharedCN(uint32_t accountId, uint32_t appId);
@@ -61,6 +68,8 @@ struct WaitingCommit {
 static WaitingCommit SettleWaitingCommit(uint32_t accountId, uint32_t appId, uint64_t cloudCN,
                                          bool batchStarts = false);
 static void FinishInterruptedCommit(uint32_t accountId, uint32_t appId);
+static bool RequireFullList(uint32_t accountId, uint32_t appId,
+                            const std::unordered_map<std::string, std::string>& shaOf = {});
 // What Steam must not take from the cloud: copies older than this device's file, because
 // the newer version never got there and can't be sent any more.
 struct OutdatedCopies {
@@ -69,6 +78,8 @@ struct OutdatedCopies {
     // list once: it then keeps those that aren't on it and uploads them after the next
     // game, and replaces those another device's save has a version of.
     bool fullListDue = false;
+    uint64_t fullListCn = 0;   // it was given one, and has this CN once it has taken that ...
+    bool hadThatCn = false;    // ... unless it had it before: then another request of it tells
 };
 static OutdatedCopies CurrentOutdatedCopies(uint32_t accountId, uint32_t appId,
                                             const CloudStorage::Manifest& cloud);
@@ -76,8 +87,14 @@ static bool IsOutdated(const OutdatedCopies& outdated, const std::string& name,
                        const std::vector<uint8_t>& sha);
 static bool ApplyWaitingCommit(uint32_t accountId, uint32_t appId, uint64_t localCN,
                                CloudStorage::Manifest& files);
+static std::string OutdatedCopiesPath(uint32_t accountId, uint32_t appId);
+static void ConfirmFullList(uint32_t accountId, uint32_t appId, uint64_t clientCN);
+static bool NeedsFullListAgain(uint32_t accountId, uint32_t appId);
+static void NoteFilesInCloud(uint32_t accountId, uint32_t appId, const CloudStorage::CloudAppState& cloud,
+                             uint64_t clientCN, const std::vector<LocalStorage::FileEntry>& told);
 static void LeaveOutOutdatedCopies(uint32_t accountId, uint32_t appId,
                                    const OutdatedCopies& outdated, bool fromCloud, bool fullList,
+                                   uint64_t clientCN, uint64_t serverCN,
                                    std::vector<LocalStorage::FileEntry>& files);
 }
 
@@ -216,6 +233,8 @@ void ShutdownRpcHandlers() {
 // are never destroyed: publish threads use them while Steam exits.)
 static std::unordered_set<uint64_t>& g_fullManifestSentApps = *new std::unordered_set<uint64_t>();
 static std::mutex& g_fullManifestSentMutex = *new std::mutex();
+// Those that got one because they needed it (OutdatedCopies::fullListDue). Same mutex.
+static std::unordered_set<uint64_t> g_fullListGiven;
 
 // Per-(account, app) cached CN and buildId for the fast repeat-call path.
 static std::unordered_map<uint64_t, uint64_t>& g_cachedCloudCN =
@@ -235,6 +254,53 @@ static uint64_t GetCachedAppBuildIdHwm(uint32_t accountId, uint32_t appId) {
 // The CN Steam said it has in its last changelist request, per app.
 static std::unordered_map<uint64_t, uint64_t> g_steamCN;
 static std::mutex g_steamCNMutex;
+// 0 if it hasn't asked yet.
+static uint64_t SteamCN(uint64_t appKey) {
+    std::lock_guard<std::mutex> lock(g_steamCNMutex);
+    const auto steam = g_steamCN.find(appKey);
+    return steam == g_steamCN.end() ? 0 : steam->second;
+}
+
+// The files Steam was last told of, and the CN it has once it has taken that list. An upload
+// of one of them then proves that Steam knows this version: else it would have downloaded it
+// or asked the player.
+struct ToldFiles {
+    uint64_t cn = 0;
+    std::unordered_map<std::string, std::vector<uint8_t>> shaOf;
+};
+static std::mutex g_toldFilesMutex;
+static std::unordered_map<uint64_t, ToldFiles>& g_toldFiles =
+    *new std::unordered_map<uint64_t, ToldFiles>();
+
+// Steam asks again. If it doesn't have that CN, it hasn't taken the list (yet).
+static void CheckToldFiles(uint64_t appKey, uint64_t clientCN) {
+    std::lock_guard<std::mutex> lock(g_toldFilesMutex);
+    const auto told = g_toldFiles.find(appKey);
+    if (told != g_toldFiles.end() && told->second.cn != clientCN) g_toldFiles.erase(told);
+}
+static void NoteToldFiles(uint64_t appKey, uint64_t serverCN, bool fullList,
+                          const std::vector<LocalStorage::FileEntry>& files) {
+    if (files.empty()) return;
+    std::lock_guard<std::mutex> lock(g_toldFilesMutex);
+    auto& told = g_toldFiles[appKey];
+    if (fullList) told.shaOf.clear();
+    told.cn = serverCN;
+    for (const auto& f : files) told.shaOf[f.filename] = f.deleted ? std::vector<uint8_t>() : f.sha;
+}
+// Steam downloads it, so it didn't have it. Whether it gets it shows in the cached copy.
+static void ForgetToldFile(uint64_t appKey, const std::string& name) {
+    std::lock_guard<std::mutex> lock(g_toldFilesMutex);
+    const auto told = g_toldFiles.find(appKey);
+    if (told != g_toldFiles.end()) told->second.shaOf.erase(name);
+}
+static bool SteamKnowsVersion(uint64_t appKey, uint64_t cloudCN, const std::string& name,
+                              const std::vector<uint8_t>& sha) {
+    std::lock_guard<std::mutex> lock(g_toldFilesMutex);
+    const auto told = g_toldFiles.find(appKey);
+    if (told == g_toldFiles.end() || told->second.cn != cloudCN) return false;
+    const auto file = told->second.shaOf.find(name);
+    return file != told->second.shaOf.end() && file->second == sha;
+}
 
 // The next changelist looks at the cloud again and lists every file.
 static void ForgetSentManifest(uint32_t accountId, uint32_t appId) {
@@ -572,6 +638,8 @@ static bool RemoveFileToken(uint32_t accountId, uint32_t appId, const std::strin
     return false;
 }
 
+static void MarkFileTokensDirty(uint32_t accountId, uint32_t appId);
+
 // Persist file -> root-token map (memory wins on key conflicts).
 static void PersistFileTokens(uint32_t accountId, uint32_t appId) {
     uint64_t key = MakeAppAccountKey(accountId, appId);
@@ -605,6 +673,7 @@ static void PersistFileTokens(uint32_t accountId, uint32_t appId) {
     }
     if (!CloudStorage::SaveFileTokens(accountId, appId, snapshot)) {
         LOG("[RecordFileToken] file_tokens.dat local persist FAILED app %u -- in-memory mapping diverges from disk", appId);
+        MarkFileTokensDirty(accountId, appId);   // the next batch tries again
     }
 }
 
@@ -645,6 +714,27 @@ static std::string GetMachineName() {
 }
 
 
+// A request that decides by a game's notes needs to know all of them. Something can have one
+// open for longer than Steam can wait (notes.h). Guessing then could put an older save in
+// place of a newer one; a failure only makes Steam say that it couldn't sync, or try again.
+static bool AreNotesKnown(uint32_t accountId, uint32_t appId, const char* request) {
+    CloudStorage::Manifest unused;
+    if (IsPendingPublishKnown(accountId, appId) &&
+        Notes::IsKnown(OutdatedCopiesPath(accountId, appId)) &&
+        LocalStorage::IsChangeNumberKnown(accountId, appId) &&
+        CloudStorage::ReadLocalManifest(accountId, appId, unused) != FileRead::Unreadable &&
+        PendingOpsJournal::IsReadable(accountId, appId) &&
+        LocalMetadataStore::AreTokensReadable(accountId, appId)) return true;
+    LOG("[NS] %s app=%u: something keeps a file of this game's from being read; not answering "
+        "without it", request, appId);
+    return false;
+}
+
+static std::atomic<int> g_changelistFetchMs{12000};
+#ifdef CLOUDREDIRECT_TESTING
+void SetChangelistFetchMsForTesting(int ms) { g_changelistFetchMs.store(ms); }
+#endif
+
 // Returns the blob-store file list; Steam compares vs. remotecache.vdf.
 RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqBody) {
     SetRpcCrashContext("GetChangelist:entry", "Cloud.GetAppFileChangelist#1", appId);
@@ -667,6 +757,10 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         std::lock_guard<std::mutex> lock(g_steamCNMutex);
         g_steamCN[appKey] = clientChangeNumber;
     }
+    CheckToldFiles(appKey, clientChangeNumber);
+    if (!AreNotesKnown(accountId, appId, "GetAppFileChangelist"))
+        return RpcResult(PB::Writer(), kEResultFail);
+    ConfirmFullList(accountId, appId, clientChangeNumber);
 
     // Inject quota before ComputeLastKnownSyncState can run.
     EnsureAppQuotaInjected(accountId, appId, nullptr);
@@ -701,9 +795,12 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             }
         }
         // A commit waiting to reach the cloud is resumed, or settled, further down. What
-        // Steam was told before may not hold any more then.
-        if (repeatCall && HasPendingPublishFor(accountId, appId,
-                              LocalStorage::GetChangeNumber(accountId, appId))) {
+        // Steam was told before may not hold any more then. Nor was a full list that it
+        // needs taken, if it still doesn't have its CN; unless the player chose this
+        // device's files over those.
+        if (repeatCall && (HasPendingPublishFor(accountId, appId,
+                               LocalStorage::GetChangeNumber(accountId, appId)) ||
+                           NeedsFullListAgain(accountId, appId))) {
             repeatCall = false;
             ForgetSentManifest(accountId, appId);
         }
@@ -760,7 +857,7 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         SetRpcCrashContext("GetChangelist:fetch-cloud", "Cloud.GetAppFileChangelist#1", appId);
         // Bounded: timeout falls through to local-manifest fallback (background fetch
         // warms cache). Stay under the 15s BMainLoop watchdog.
-        static constexpr int kChangelistFetchDeadlineMs = 12000;
+        const int kChangelistFetchDeadlineMs = g_changelistFetchMs.load();
         // Also within what is left of this RPC's Steam-wait budget (the CN probe
         // above may have used some of it).
         int fetchDeadlineMs = kChangelistFetchDeadlineMs;
@@ -859,6 +956,12 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
     // only a saved file list shows that something is waiting. The earlier publish
     // barrier was awaited above, and the merge keeps cloud entries.
 
+    if (!NoteCutOffUpload(accountId, appId, haveCloudManifest ? &cloudManifest : nullptr)) {
+        LOG("[NS-CL] GetAppFileChangelist app=%u: can't note what the last upload handed over -- "
+            "failing so Steam isn't offered older files; it will retry", appId);
+        return RpcResult(PB::Writer(), kEResultFail);
+    }
+
     // Set when this device has a commit the fetched state doesn't include. Decided
     // before the catch-up starts: it can finish before the answer is built.
     bool protectLocal = false;
@@ -893,8 +996,9 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         SetRpcCrashContext("GetChangelist:local-fallback", "Cloud.GetAppFileChangelist#1", appId);
         uint64_t localCN = LocalStorage::GetChangeNumber(accountId, appId);
 
-        auto localManifest = CloudStorage::LoadLocalManifest(accountId, appId);
-        if (!localManifest.empty()) {
+        // An empty one says that there are no saves (any more), whatever is in the cache.
+        CloudStorage::Manifest localManifest;
+        if (CloudStorage::ReadLocalManifest(accountId, appId, localManifest) == FileRead::Ok) {
             cloudCN = localCN;
             for (const auto& [name, me] : localManifest) {
                 cloudManifest[name] = me;
@@ -937,6 +1041,17 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
             "%llu); returning empty delta at CN=%llu to protect local saves",
             appId, (unsigned long long)guardLocalCN, (unsigned long long)cloudCN,
             (unsigned long long)serverChangeNumber);
+    } else if (CloudStorage::IsSignedOut() && clientChangeNumber > 0 &&
+               clientChangeNumber >= guardLocalCN &&
+               (!outdated.fullListDue || outdated.fullListCn == clientChangeNumber)) {
+        // Steam has all that this device knows of, or more: the manifest doesn't have every
+        // file that came from another device. A full list would make Steam forget those, with
+        // whatever was changed in them since. (A full list that is still due by its CN was
+        // most likely taken.)
+        serverChangeNumber = clientChangeNumber;
+        answerIsCloudState = false;
+        LOG("[NS-CL] GetAppFileChangelist app=%u: signed out, nothing newer here than Steam's CN "
+            "%llu; returning empty delta", appId, (unsigned long long)clientChangeNumber);
     } else if (inconclusiveFetch) {
         // Cloud state unknown: serve local files as a pure delta (is_only_delta=1)
         // so Steam never reconcile-deletes or treats it as cloud-empty. Don't rewind CN.
@@ -945,9 +1060,11 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         serverChangeNumber = clientChangeNumber > cloudCN ? clientChangeNumber : cloudCN;
         responseIsDelta = true;
         answerIsCloudState = false;
+        // Not in the manifest: a deleted save whose cached copy couldn't be removed, for one.
         files.erase(std::remove_if(files.begin(), files.end(),
-            [](const LocalStorage::FileEntry& fe) {
-                return IsReservedBlobFilename(fe.filename);
+            [&](const LocalStorage::FileEntry& fe) {
+                return IsReservedBlobFilename(fe.filename) ||
+                       (haveCloudManifest && !cloudManifest.count(fe.filename));
             }), files.end());
         LOG("[NS-CL] GetAppFileChangelist app=%u: INCONCLUSIVE cloud fetch -- serving %zu "
             "local files as delta at CN=%llu (clientCN=%llu); will NOT signal cloud-empty",
@@ -1052,10 +1169,11 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
         // No cloud manifest -- serve local files as delta (don't trigger reconcile-deletes)
         SetRpcCrashContext("GetChangelist:local-files", "Cloud.GetAppFileChangelist#1", appId);
         
-        files = LocalStorage::GetFileList(accountId, appId);
+        bool complete = false;
+        files = LocalStorage::GetFileList(accountId, appId, &complete);
         serverChangeNumber = LocalStorage::GetChangeNumber(accountId, appId);
         // cloud active but fetch failed -> delta (don't delete unverified); cloud inactive -> authoritative
-        responseIsDelta = CloudStorage::IsCloudActive();
+        responseIsDelta = CloudStorage::IsCloudActive() || !complete;
 
         files.erase(std::remove_if(files.begin(), files.end(),
             [](const LocalStorage::FileEntry& fe) {
@@ -1064,10 +1182,26 @@ RpcResult HandleGetChangelist(uint32_t appId, const std::vector<PB::Field>& reqB
     }
 
     // Signed out: the CN Steam has is the only trace of what it last synced with. A save
-    // made now is based on that (LastSharedCN).
-    if (CloudStorage::IsSignedOut())
+    // made now is based on that (LastSharedCN). Unless Steam has it from a save that was
+    // dropped or lost: another device's save can have the same CN by now.
+    if (CloudStorage::IsSignedOut() &&
+        (!outdated.fullListDue || (clientChangeNumber > 0 && outdated.fullListCn == clientChangeNumber)))
         serverChangeNumber = (std::max)(serverChangeNumber, clientChangeNumber);
-    LeaveOutOutdatedCopies(accountId, appId, outdated, listIsFromCloud, !responseIsDelta, files);
+    // Steam forgets the files that a full list leaves out. Were that not on the disk, the next
+    // session would offer it the older copies, and Steam would take them without asking.
+    if (!responseIsDelta && !outdated.shaOf.empty() &&
+        !Notes::IsSettled(OutdatedCopiesPath(accountId, appId))) {
+        LOG("[NS-CL] GetAppFileChangelist app=%u: can't note which copies are outdated now -- "
+            "failing; Steam will retry", appId);
+        ForgetSentManifest(accountId, appId);
+        return RpcResult(PB::Writer(), kEResultFail);
+    }
+    LeaveOutOutdatedCopies(accountId, appId, outdated, listIsFromCloud, !responseIsDelta,
+                           clientChangeNumber, serverChangeNumber, files);
+    if (haveFetchedState && !protectLocal && answerIsCloudState)
+        NoteFilesInCloud(accountId, appId, fetchedState, clientChangeNumber, files);
+    if (answerIsCloudState && listIsFromCloud)
+        NoteToldFiles(appKey, serverChangeNumber, !responseIsDelta, files);
 
     LOG("[NS-CL] GetAppFileChangelist app=%u clientCN=%llu serverCN=%llu files=%zu",
         appId, clientChangeNumber, serverChangeNumber, files.size());
@@ -1680,7 +1814,11 @@ RpcResult HandleBeginBatch(uint32_t appId, const std::vector<PB::Field>& reqBody
         return RpcResult(PB::Writer(), kEResultFail);
     }
 
+    if (!AreNotesKnown(accountId, appId, "BeginBatch"))
+        return RpcResult(PB::Writer(), kEResultFail);
     FinishInterruptedCommit(accountId, appId);
+    if (!NoteCutOffUpload(accountId, appId, nullptr, /*batchStarts=*/true))
+        return RpcResult(PB::Writer(), kEResultFail);
 
     // The CN returned here is what Steam records as synced and what we must publish
     // at CompleteBatch -- they have to match, or Steam re-downloads what it just
@@ -1741,6 +1879,7 @@ RpcResult HandleBeginBatch(uint32_t appId, const std::vector<PB::Field>& reqBody
                     if (IsOutdated(outdated, clean, cloudSha)) continue;   // older than what comes now
                     notListed.push_back(clean);
                     // Synced down or up: seen here as well.
+                    if (SteamKnowsVersion(key, cloudCN, clean, cloudSha)) continue;
                     auto stored = LocalStorage::GetFileEntry(accountId, appId, clean);
                     if (!stored || stored->sha != cloudSha) unseen.push_back(clean);
                 }
@@ -1750,6 +1889,10 @@ RpcResult HandleBeginBatch(uint32_t appId, const std::vector<PB::Field>& reqBody
                         "upload so it can't overwrite them; Steam will re-sync and ask",
                         appId, unseen.size(), (unsigned long long)cloudCN,
                         (unsigned long long)localCN, unseen.front().c_str());
+                    // Steam only sees and asks if it is told. At the cloud's CN it wouldn't be:
+                    // it may well have this version, but that couldn't be noted here (a full
+                    // disk, a file in use), and each upload would be refused from now on.
+                    if (SteamCN(key) >= cloudCN) RequireFullList(accountId, appId);
                     return RpcResult(PB::Writer(), kEResultFail);
                 }
                 // The upload replaces the stored copies. If it is cut short, these versions
@@ -1762,6 +1905,7 @@ RpcResult HandleBeginBatch(uint32_t appId, const std::vector<PB::Field>& reqBody
                         entry.sha = there.sha;
                         entry.timestamp = there.timestamp;
                         entry.size = there.size;
+                        entry.cloudCn = cloudCN;
                     }
                     auto syncMtx = CloudStorage::AcquireAppSyncMutex(accountId, appId);
                     auto lock = LockWhileSteamWaits(*syncMtx);
@@ -1793,7 +1937,20 @@ RpcResult HandleBeginBatch(uint32_t appId, const std::vector<PB::Field>& reqBody
     uint64_t assignedCN = (std::max)({localCN, cloudCN, baseCN}) + 1;
     uint64_t appBuildId = 0;
     PrepareBatchCanonicalTokens(accountId, appId);
-    PendingOpsJournal::RecordUploadBatchStart(accountId, appId);
+    std::vector<std::string> announced[2];                       // uploads, deletes
+    for (const auto& f : reqBody) {
+        if ((f.fieldNum != 3 && f.fieldNum != 4) || f.wireType != PB::LengthDelimited) continue;
+        std::string clean = StripRootToken(
+            std::string(reinterpret_cast<const char*>(f.data), f.dataLen));
+        if (!clean.empty()) announced[f.fieldNum - 3].push_back(std::move(clean));
+    }
+    if (!PendingOpsJournal::RecordUploadBatchStart(accountId, appId, baseCN, assignedCN,
+                                                   std::move(announced[0]), std::move(announced[1]))) {
+        // Were Steam to end halfway, nothing would protect the files handed over by then.
+        LOG("[NS] BeginBatch app=%u: can't note that an upload starts -- failing batch; Steam "
+            "will retry", appId);
+        return RpcResult(PB::Writer(), kEResultFail);
+    }
 
     int uploadCount = 0, deleteCount = 0;
     for (auto& f : reqBody) {
@@ -1970,10 +2127,16 @@ RpcResult HandleCommitFileUpload(uint32_t appId, const std::vector<PB::Field>& r
 
     if (transferSucceeded) {
         if (HttpServer::HasBlob(accountId, appId, cleanName)) {
-            committed = true;
-
             // Trust the localhost PUT (Steam server doesn't re-verify SHA either).
-            auto blobData = HttpServer::ReadBlob(accountId, appId, cleanName);
+            std::vector<uint8_t> blobData;
+            committed = HttpServer::ReadBlob(accountId, appId, cleanName, blobData);
+            if (!committed) {
+                LOG("[NS-UP]   ERROR: %s can't be read back now; not committing it", cleanName.c_str());
+                BatchTracker_RecordFailed(accountId, appId, cleanName);
+                PB::Writer body;
+                body.WriteVarint(1, 0);          // file_committed = false
+                return RpcResult(std::move(body), kEResultFail);
+            }
             LOG("[NS-UP]   committed: %s (%zu bytes)", cleanName.c_str(), blobData.size());
 
             // Hash the exact bytes uploaded for the manifest; re-stat'ing the disk
@@ -1985,7 +2148,7 @@ RpcResult HandleCommitFileUpload(uint32_t appId, const std::vector<PB::Field>& r
             // Record mtime so peer's localtime matches our remotetime. When the file
             // isn't in our mirror, round the wall clock instead of flooring.
             uint64_t uploadedTs = 0;
-            if (auto e = LocalStorage::GetFileEntry(accountId, appId, cleanName)) {
+            if (auto e = LocalStorage::GetFileEntry(accountId, appId, cleanName); e && e->timestamp) {
                 uploadedTs = e->timestamp;
             } else {
                 struct timespec ts_now;
@@ -2008,13 +2171,16 @@ RpcResult HandleCommitFileUpload(uint32_t appId, const std::vector<PB::Field>& r
                         blobPtr, blobData.size());
                 if (!stored) {
                     LOG("[NS-UP]   ERROR: failed to store blob for %s", cleanName.c_str());
-                    committed = false;
-                    HttpServer::DeleteBlob(accountId, appId, cleanName);
+                    committed = false;        // the older copy stays: it may still be waiting
+                    BatchTracker_RecordFailed(accountId, appId, cleanName);
                 } else if (!isStaged) {
                     // Non-batch path: update the manifest with the uploaded bytes'
                     // SHA/size directly (not a disk re-read).
-                    CloudStorage::UpdateManifestEntry(accountId, appId, cleanName,
-                        uploadedSha, uploadedTs, uploadedSize);
+                    CloudStorage::ManifestEntry entry;
+                    entry.sha = uploadedSha;
+                    entry.timestamp = uploadedTs;
+                    entry.size = uploadedSize;
+                    CloudStorage::UpdateManifestEntry(accountId, appId, cleanName, std::move(entry));
                 }
             }
 
@@ -2027,6 +2193,7 @@ RpcResult HandleCommitFileUpload(uint32_t appId, const std::vector<PB::Field>& r
             }
         } else {
             LOG("[NS-UP]   WARNING: blob not found after PUT for %s (clean=%s)", filename.c_str(), cleanName.c_str());
+            BatchTracker_RecordFailed(accountId, appId, cleanName);
         }
 
     } else {
@@ -2037,7 +2204,8 @@ RpcResult HandleCommitFileUpload(uint32_t appId, const std::vector<PB::Field>& r
 
     PB::Writer body;
     body.WriteVarint(1, committed ? 1 : 0);          // file_committed
-    return body;
+    // Steam counts the file as synced unless this call fails.
+    return RpcResult(std::move(body), committed || !transferSucceeded ? kEResultOK : kEResultFail);
 }
 
 // Native over-quota eviction (mirrors YldOnAppExit). Mutates `files`; returns evicted.
@@ -2205,6 +2373,26 @@ struct PublishJob {
     // Steam exited, retries ran out): its file list comes from the saved
     // pending-publish file.
     bool catchUp = false;
+    // From its saved list: dropped for another device's save, which may not be finished;
+    // and whether the manifest snapshot at its CN proves that it was published.
+    bool dropped = false;
+    bool listRequired = false;   // dropped, and it is noted that Steam needs a full list
+    bool snapshotIsProof = false;
+    // This device's commits before this one that may have reached the cloud although no answer
+    // came: a cloud at that CN with these files wasn't moved there by another device.
+    struct Earlier {
+        uint64_t cn = 0;
+        std::unordered_map<std::string, std::vector<uint8_t>> shaOf;
+        std::vector<std::string> deletes;
+        std::string sentList;              // see below
+    };
+    std::vector<Earlier> earlier;
+    // Uploads that are left out of the cloud's list because the game may not have more there.
+    std::unordered_set<std::string> evicted;
+    // When none of its files shows whether a list in the cloud is this commit (it only deletes,
+    // or all are left out): the whole list that was sent.
+    std::string sentList;
+    bool tried = true;       // whether this one may be such a commit later
 };
 
 // The file list of a publish that hasn't reached the cloud yet, saved in the
@@ -2241,26 +2429,45 @@ static std::vector<uint8_t> BytesOfHex(const std::string& hex) {
     return out;
 }
 
-// Guards the per-app files below: Steam's threads read them while publish threads
-// write them, and Windows can't replace or remove a file that is open.
+// Held while one of the per-app notes below is read, changed and saved again.
 static std::mutex& g_publishFilesMtx = *new std::mutex();
 
-// Caller holds g_publishFilesMtx.
-static std::optional<Json::Value> ReadJsonObject(const std::string& path) {
-    std::ifstream in(FileUtil::Utf8ToPath(path), std::ios::binary);
-    if (!in) return std::nullopt;
-    std::ostringstream text;
-    text << in.rdbuf();   // a read error just ends it; a stream iterator would throw
-    auto root = Json::Parse(text.str());
+// Caller holds g_publishFilesMtx. nullopt: there is none, or it can't be read (see *read).
+static std::optional<Json::Value> ReadJsonObject(const std::string& path, FileRead* read = nullptr) {
+    std::string text;
+    const FileRead result = Notes::Load(path, text);
+    if (read) *read = result;
+    if (result != FileRead::Ok) return std::nullopt;
+    auto root = Json::Parse(text);
     if (root.type != Json::Type::Object) return std::nullopt;
     return root;
 }
 
+// False when it couldn't be saved; what was there before still holds then.
 static bool SavePendingPublish(const PublishJob& job) {
     auto root = Json::Object();
     root.objVal["cn"] = Json::Number((double)job.publishCN);
     root.objVal["base"] = Json::Number((double)job.baseCN);
+    // Since 2.7.2 a commit's manifest snapshot is only saved once the cloud has it.
+    root.objVal["snapshot_is_proof"] = Json::Number(1);
     if (job.partial) root.objVal["partial"] = Json::Number(1);
+    if (job.dropped) root.objVal["dropped"] = Json::Number(1);
+    if (job.listRequired) root.objVal["list_required"] = Json::Number(1);
+    root.objVal["tried"] = Json::Number(job.tried ? 1 : 0);
+    auto earlier = Json::Array();
+    for (const auto& commit : job.earlier) {
+        auto c = Json::Object();
+        c.objVal["cn"] = Json::Number((double)commit.cn);
+        auto files = Json::Object();
+        for (const auto& [name, sha] : commit.shaOf) files.objVal[name] = Json::String(HexOfBytes(sha));
+        c.objVal["files"] = std::move(files);
+        auto gone = Json::Array();
+        for (const auto& name : commit.deletes) gone.arrVal.push_back(Json::String(name));
+        c.objVal["deletes"] = std::move(gone);
+        c.objVal["sent_list"] = Json::String(commit.sentList);
+        earlier.arrVal.push_back(std::move(c));
+    }
+    root.objVal["earlier"] = std::move(earlier);
     auto uploads = Json::Array();
     for (const auto& name : *job.uploads) {
         auto u = Json::Object();
@@ -2283,26 +2490,51 @@ static bool SavePendingPublish(const PublishJob& job) {
     auto lost = Json::Array();
     for (const auto& name : job.lost) lost.arrVal.push_back(Json::String(name));
     root.objVal["lost"] = std::move(lost);
+    auto evicted = Json::Array();
+    for (const auto& name : job.evicted) evicted.arrVal.push_back(Json::String(name));
+    root.objVal["evicted"] = std::move(evicted);
+    root.objVal["sent_list"] = Json::String(job.sentList);
     std::lock_guard<std::mutex> lock(g_publishFilesMtx);
-    if (FileUtil::AtomicWriteText(PendingPublishPath(job.accountId, job.appId), Json::Stringify(root)))
+    if (Notes::SaveOrKeep(PendingPublishPath(job.accountId, job.appId), Json::Stringify(root)))
         return true;
     LOG("[NS] Publish app %u: could not save the pending file list", job.appId);
     return false;
 }
 
-static std::optional<Json::Value> ReadPendingPublish(uint32_t accountId, uint32_t appId) {
-    std::lock_guard<std::mutex> lock(g_publishFilesMtx);
-    return ReadJsonObject(PendingPublishPath(accountId, appId));
+// True when these files hold what the commit uploaded, and not what it deleted.
+// False when the files of the cloud's list don't show whether it is this commit.
+static bool CanTellFromFiles(const PublishJob& job, const std::unordered_set<std::string>& leftOut) {
+    return std::any_of(job.uploads->begin(), job.uploads->end(),
+                       [&](const std::string& name) { return leftOut.count(name) == 0; });
+}
+static std::string FingerprintOf(const CloudStorage::CloudAppState& state) {
+    std::vector<std::string> files;
+    for (const auto& [name, file] : state.files) files.push_back(name + '\n' + HexOfBytes(file.sha) + '\n');
+    std::sort(files.begin(), files.end());
+    std::string all = "list\n";
+    for (const auto& file : files) all += file;
+    return HexOfBytes(LocalStorage::SHA1(reinterpret_cast<const uint8_t*>(all.data()), all.size()));
+}
+template <typename Files>
+static bool HoldCommit(const Files& files, const PublishJob& job) {
+    for (const auto& name : *job.uploads) {
+        if (job.evicted.count(name)) continue;
+        const auto meta = job.uploadMeta->find(name);
+        const auto it = files.find(name);
+        if (meta == job.uploadMeta->end() || it == files.end() ||
+            it->second.sha != meta->second.sha) return false;
+    }
+    return std::none_of(job.deletes->begin(), job.deletes->end(),
+                        [&](const std::string& name) { return files.count(name) > 0; });
 }
 
-// True when a saved file list exists for exactly this CN.
-static bool HasPendingPublishFor(uint32_t accountId, uint32_t appId, uint64_t cn) {
-    auto root = ReadPendingPublish(accountId, appId);
-    return root && (uint64_t)(*root)["cn"].integer() == cn;
-}
-
-static bool LoadPendingPublish(uint32_t accountId, uint32_t appId, PublishJob& job) {
-    auto root = ReadPendingPublish(accountId, appId);
+// The saved list, whatever has become of its commit.
+static bool LoadPublishNote(uint32_t accountId, uint32_t appId, PublishJob& job) {
+    std::optional<Json::Value> root;
+    {
+        std::lock_guard<std::mutex> lock(g_publishFilesMtx);
+        root = ReadJsonObject(PendingPublishPath(accountId, appId));
+    }
     if (!root) return false;
     job.accountId = accountId;
     job.appId = appId;
@@ -2312,6 +2544,18 @@ static bool LoadPendingPublish(uint32_t accountId, uint32_t appId, PublishJob& j
     // above it, and a catch-up only starts when the cloud is exactly there.
     job.baseCN = root->has("base") ? (uint64_t)(*root)["base"].integer() : job.publishCN - 1;
     job.partial = (*root)["partial"].integer() != 0;
+    job.dropped = (*root)["dropped"].integer() != 0;
+    job.listRequired = (*root)["list_required"].integer() != 0;
+    job.snapshotIsProof = (*root)["snapshot_is_proof"].integer() != 0;
+    job.tried = !root->has("tried") || (*root)["tried"].integer() != 0;
+    for (const auto& c : (*root)["earlier"].arrVal) {
+        PublishJob::Earlier commit;
+        commit.cn = (uint64_t)c["cn"].integer();
+        for (const auto& [name, sha] : c["files"].objVal) commit.shaOf[name] = BytesOfHex(sha.str());
+        for (const auto& name : c["deletes"].arrVal) commit.deletes.push_back(name.str());
+        commit.sentList = c["sent_list"].str();
+        job.earlier.push_back(std::move(commit));
+    }
     for (const auto& u : (*root)["uploads"].arrVal) {
         const std::string name = u["name"].str();
         if (name.empty()) continue;
@@ -2330,17 +2574,45 @@ static bool LoadPendingPublish(uint32_t accountId, uint32_t appId, PublishJob& j
         if (!d.str().empty()) job.deletes->push_back(d.str());
     for (const auto& name : (*root)["lost"].arrVal)
         if (!name.str().empty()) job.lost.insert(name.str());
+    for (const auto& name : (*root)["evicted"].arrVal) job.evicted.insert(name.str());
+    job.sentList = (*root)["sent_list"].str();
     return true;
 }
 
+// The commit that is waiting to reach the cloud, if any. A list can outlive its commit when
+// something had the file open as it was to be removed, for as long as Steam ran: then it says
+// that the commit was dropped, or the cloud is known to have had it.
+static bool LoadPendingPublish(uint32_t accountId, uint32_t appId, PublishJob& job) {
+    if (!LoadPublishNote(accountId, appId, job) || job.dropped) return false;
+    CloudStorage::Manifest then;
+    return !(job.snapshotIsProof &&
+             CloudStorage::LoadManifestSnapshot(accountId, appId, job.publishCN, then) == FileRead::Ok &&
+             HoldCommit(then, job));
+}
+
+// False when that can't be told now: the list or the proof can't be read.
+static bool IsPendingPublishKnown(uint32_t accountId, uint32_t appId) {
+    if (!Notes::IsKnown(PendingPublishPath(accountId, appId))) return false;
+    PublishJob job;
+    CloudStorage::Manifest unused;
+    return !LoadPublishNote(accountId, appId, job) || !job.snapshotIsProof ||
+           CloudStorage::LoadManifestSnapshot(accountId, appId, job.publishCN, unused) !=
+               FileRead::Unreadable;
+}
+
+// True when a commit of exactly this CN is waiting.
+static bool HasPendingPublishFor(uint32_t accountId, uint32_t appId, uint64_t cn) {
+    PublishJob waiting;
+    return LoadPendingPublish(accountId, appId, waiting) && waiting.publishCN == cn;
+}
+
 // Drops the saved list once the cloud holds its CN (or a later one).
-static void ClearPendingPublish(uint32_t accountId, uint32_t appId, uint64_t cloudCN) {
+static bool ClearPendingPublish(uint32_t accountId, uint32_t appId, uint64_t cloudCN) {
     std::lock_guard<std::mutex> lock(g_publishFilesMtx);
     const std::string path = PendingPublishPath(accountId, appId);
     auto root = ReadJsonObject(path);
-    if (!root || (uint64_t)(*root)["cn"].integer() > cloudCN) return;
-    std::error_code ec;
-    std::filesystem::remove(FileUtil::Utf8ToPath(path), ec);
+    if (root && (uint64_t)(*root)["cn"].integer() > cloudCN) return true;
+    return Notes::Remove(path);
 }
 
 // Saved per app like the list above.
@@ -2348,56 +2620,64 @@ static std::string OutdatedCopiesPath(uint32_t accountId, uint32_t appId) {
     return LocalStorage::GetAppPath(accountId, appId) + kOutdatedCopiesFilename;
 }
 
-// Applies change(OutdatedCopies&), which returns whether to save, and returns the result.
+// Applies change(OutdatedCopies&), which returns whether to save. *result gets what holds
+// then. True when that is on the disk as well.
 template <typename Change>
-static OutdatedCopies UpdateOutdatedCopies(uint32_t accountId, uint32_t appId, Change change) {
+static bool UpdateOutdatedCopies(uint32_t accountId, uint32_t appId, Change change,
+                                 OutdatedCopies* result = nullptr) {
     std::lock_guard<std::mutex> lock(g_publishFilesMtx);
     const std::string path = OutdatedCopiesPath(accountId, appId);
     OutdatedCopies outdated;
-    if (const auto saved = ReadJsonObject(path)) {
+    FileRead read;
+    if (const auto saved = ReadJsonObject(path, &read)) {
         outdated.fullListDue = (*saved)["full_list_due"].integer() != 0;
+        outdated.fullListCn = (uint64_t)(*saved)["full_list_cn"].integer();
+        outdated.hadThatCn = (*saved)["had_that_cn"].integer() != 0;
         for (const auto& [name, sha] : (*saved)["copies"].objVal) outdated.shaOf[name] = sha.str();
     }
-    if (!change(outdated)) return outdated;
-    std::error_code ec;
-    if (outdated.shaOf.empty() && !outdated.fullListDue) {
-        std::filesystem::remove(FileUtil::Utf8ToPath(path), ec);
-        return outdated;
-    }
+    if (read == FileRead::Unreadable) return false;   // never replace what can't be read
+    const bool changed = change(outdated);
+    if (result) *result = outdated;
+    if (!changed) return Notes::IsSettled(path);
+    if (outdated.shaOf.empty() && !outdated.fullListDue) return Notes::Remove(path);
     auto root = Json::Object();
     root.objVal["full_list_due"] = Json::Number(outdated.fullListDue ? 1 : 0);
+    if (outdated.fullListCn) root.objVal["full_list_cn"] = Json::Number((double)outdated.fullListCn);
+    if (outdated.hadThatCn) root.objVal["had_that_cn"] = Json::Number(1);
     auto copies = Json::Object();
     for (const auto& [name, sha] : outdated.shaOf) copies.objVal[name] = Json::String(sha);
     root.objVal["copies"] = std::move(copies);
-    if (!FileUtil::AtomicWriteText(path, Json::Stringify(root)))
-        LOG("[NS] app=%u: could not save the list of outdated copies", appId);
-    return outdated;
+    return Notes::Save(path, Json::Stringify(root));
 }
 
 // See OutdatedCopies::fullListDue. shaOf: the copies that are outdated from now on.
-static void RequireFullList(uint32_t accountId, uint32_t appId,
-                            const std::unordered_map<std::string, std::string>& shaOf = {}) {
-    UpdateOutdatedCopies(accountId, appId, [&](OutdatedCopies& outdated) {
+// True when that is on the disk.
+static bool RequireFullList(uint32_t accountId, uint32_t appId,
+                            const std::unordered_map<std::string, std::string>& shaOf) {
+    const bool saved = UpdateOutdatedCopies(accountId, appId, [&](OutdatedCopies& outdated) {
         for (const auto& [name, sha] : shaOf) outdated.shaOf[name] = sha;
+        outdated.fullListCn = 0;
+        outdated.hadThatCn = false;
         return outdated.fullListDue = true;
     });
     ForgetSentManifest(accountId, appId);
+    return saved;
 }
 
 // Files of this device that never reached the cloud and can't be sent any more. shaOf:
-// the copies the cloud has of them, if any.
-static void NoteLostFiles(uint32_t accountId, uint32_t appId,
+// the copies the cloud has of them, if any. True when that is on the disk.
+static bool NoteLostFiles(uint32_t accountId, uint32_t appId,
                           const std::unordered_map<std::string, std::string>& shaOf) {
     LOG("[NS] app=%u: some files never reached the cloud and can't be sent any more; Steam "
         "keeps its own (%zu have an older copy there) and uploads them after the next game",
         appId, shaOf.size());
-    RequireFullList(accountId, appId, shaOf);
+    return RequireFullList(accountId, appId, shaOf);
 }
 
-// Forgets the copies the cloud has a different version of by now.
+// Forgets the copies the cloud has a different version of by now. True when that is on the disk.
 template <typename CloudFiles>
-static void ForgetReplacedCopies(uint32_t accountId, uint32_t appId, const CloudFiles& cloud) {
-    UpdateOutdatedCopies(accountId, appId, [&](OutdatedCopies& outdated) {
+static bool ForgetReplacedCopies(uint32_t accountId, uint32_t appId, const CloudFiles& cloud) {
+    return UpdateOutdatedCopies(accountId, appId, [&](OutdatedCopies& outdated) {
         const size_t before = outdated.shaOf.size();
         for (auto it = outdated.shaOf.begin(); it != outdated.shaOf.end();) {
             const auto copy = cloud.find(it->first);
@@ -2411,7 +2691,9 @@ static void ForgetReplacedCopies(uint32_t accountId, uint32_t appId, const Cloud
 static OutdatedCopies CurrentOutdatedCopies(uint32_t accountId, uint32_t appId,
                                             const CloudStorage::Manifest& cloud) {
     ForgetReplacedCopies(accountId, appId, cloud);
-    return UpdateOutdatedCopies(accountId, appId, [](OutdatedCopies&) { return false; });
+    OutdatedCopies current;
+    UpdateOutdatedCopies(accountId, appId, [](OutdatedCopies&) { return false; }, &current);
+    return current;
 }
 
 static bool IsOutdated(const OutdatedCopies& outdated, const std::string& name,
@@ -2424,16 +2706,79 @@ static bool IsOutdated(const OutdatedCopies& outdated, const std::string& name,
 // the cloud is this device's own cached copy, which isn't what the player has either.
 static void LeaveOutOutdatedCopies(uint32_t accountId, uint32_t appId,
                                    const OutdatedCopies& outdated, bool fromCloud, bool fullList,
+                                   uint64_t clientCN, uint64_t serverCN,
                                    std::vector<LocalStorage::FileEntry>& files) {
     files.erase(std::remove_if(files.begin(), files.end(), [&](const LocalStorage::FileEntry& f) {
         return IsOutdated(outdated, f.filename, f.sha) ||
                ((f.deleted || !fromCloud) && outdated.shaOf.count(f.filename) > 0);
     }), files.end());
-    if (fullList && outdated.fullListDue)
-        UpdateOutdatedCopies(accountId, appId, [](OutdatedCopies& o) {
-            o.fullListDue = false;
-            return true;
-        });
+    if (!fullList || !outdated.fullListDue) return;
+    // It stays due: Steam can end, or fail to get a file, before it has taken the list.
+    {
+        std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
+        g_fullListGiven.insert(MakeAppAccountKey(accountId, appId));
+    }
+    UpdateOutdatedCopies(accountId, appId, [&](OutdatedCopies& o) {
+        o.fullListCn = serverCN;
+        o.hadThatCn = clientCN == serverCN;
+        return true;
+    });
+}
+
+// Steam asks again: with this CN it has taken the full list.
+static void ConfirmFullList(uint32_t accountId, uint32_t appId, uint64_t clientCN) {
+    bool given;                                    // by this process
+    {
+        std::lock_guard<std::mutex> lock(g_fullManifestSentMutex);
+        given = g_fullListGiven.count(MakeAppAccountKey(accountId, appId)) > 0;
+    }
+    UpdateOutdatedCopies(accountId, appId, [&](OutdatedCopies& o) {
+        if (!o.fullListDue || o.fullListCn == 0 || o.fullListCn != clientCN ||
+            (o.hadThatCn && !given)) return false;
+        o.fullListDue = o.hadThatCn = false;
+        o.fullListCn = 0;
+        return true;
+    });
+}
+
+static bool NeedsFullListAgain(uint32_t accountId, uint32_t appId) {
+    {
+        std::lock_guard<std::mutex> lock(g_conflictMutex);
+        if (g_conflictOverwriteAllowed.count(MakeAppAccountKey(accountId, appId))) return false;
+    }
+    return CurrentOutdatedCopies(accountId, appId, {}).fullListDue;
+}
+
+// Remembers which of this device's files the cloud has (ManifestEntry::cloudCn): manifests of
+// earlier versions don't say, and an answer can have got lost. deleted: what Steam is told now
+// to delete, which was there at Steam's CN.
+static void NoteFilesInCloud(uint32_t accountId, uint32_t appId, const CloudStorage::CloudAppState& cloud,
+                             uint64_t clientCN, const std::vector<LocalStorage::FileEntry>& told) {
+    using Entry = CloudStorage::ManifestEntry;
+    const auto apply = [&](CloudStorage::Manifest& manifest) {
+        bool changed = false;
+        for (auto& [name, mine] : manifest) {
+            if (mine.cloudCn != 0 && mine.cloudCn != Entry::kNotRecorded) continue;
+            const auto there = cloud.files.find(name);
+            if (there == cloud.files.end() || there->second.sha != mine.sha) continue;
+            mine.cloudCn = cloud.cn;
+            changed = true;
+        }
+        for (const auto& file : told) {
+            const auto mine = file.deleted ? manifest.find(file.filename) : manifest.end();
+            if (mine == manifest.end() || mine->second.cloudCn != Entry::kNotRecorded) continue;
+            mine->second.cloudCn = clientCN;
+            changed = true;
+        }
+        return changed;
+    };
+    CloudStorage::Manifest manifest;
+    if (CloudStorage::ReadLocalManifest(accountId, appId, manifest) != FileRead::Ok || !apply(manifest)) return;
+    auto syncMtx = CloudStorage::AcquireAppSyncMutex(accountId, appId);
+    auto lock = LockWhileSteamWaits(*syncMtx);
+    if (lock.owns_lock() &&
+        CloudStorage::ReadLocalManifest(accountId, appId, manifest) == FileRead::Ok && apply(manifest))
+        CloudStorage::SaveManifestLocal(accountId, appId, manifest);
 }
 
 // Turns the cloud's file list into what it will be once the waiting commit has landed.
@@ -2479,15 +2824,34 @@ static uint64_t OwnPublishedCN(uint32_t accountId, uint32_t appId) {
 // True when the cloud state is this commit, or was built on it: its publish landed
 // even if this device never got to note that.
 static bool StateHoldsCommit(const CloudStorage::CloudAppState& state, const PublishJob& job) {
-    if (state.cn < job.publishCN) return false;
-    for (const auto& name : *job.uploads) {
-        const auto meta = job.uploadMeta->find(name);
-        const auto it = state.files.find(name);
-        if (meta == job.uploadMeta->end() || it == state.files.end() ||
-            it->second.sha != meta->second.sha) return false;
+    if (state.cn == job.publishCN && !CanTellFromFiles(job, job.evicted))
+        return !job.sentList.empty() && job.sentList == FingerprintOf(state);
+    return state.cn >= job.publishCN && HoldCommit(state.files, job);
+}
+
+// The cloud can have an earlier commit of this device whose answer never came. This one was
+// made on that then, not on what was there before.
+static void FindEarlierCommit(PublishJob& job, const CloudStorage::CloudAppState& state) {
+    if (state.cn <= job.baseCN) return;
+    for (const auto& commit : job.earlier) {
+        if (commit.cn != state.cn) continue;
+        const auto isThere = [&](const auto& file) {
+            const auto it = state.files.find(file.first);
+            return it != state.files.end() && it->second.sha == file.second;
+        };
+        if (commit.shaOf.empty() && (commit.sentList.empty() || commit.sentList != FingerprintOf(state))) continue;
+        if (!std::all_of(commit.shaOf.begin(), commit.shaOf.end(), isThere) ||
+            std::any_of(commit.deletes.begin(), commit.deletes.end(),
+                        [&](const std::string& name) { return state.files.count(name) > 0; })) continue;
+        LOG("[NS] Publish app %u: the cloud's CN %llu is this device's own earlier save; CN %llu "
+            "was made on it", job.appId, (unsigned long long)state.cn,
+            (unsigned long long)job.publishCN);
+        NoteOwnPublish(job.accountId, job.appId, state.cn);
+        job.baseCN = state.cn;
+        job.earlier.clear();
+        SavePendingPublish(job);
+        return;
     }
-    return std::none_of(job.deletes->begin(), job.deletes->end(),
-                        [&](const std::string& name) { return state.files.count(name) > 0; });
 }
 
 // True when another device has saved since the state this commit was made on.
@@ -2496,19 +2860,28 @@ static bool IsOvertaken(const CloudStorage::CloudAppState& state, const PublishJ
            !StateHoldsCommit(state, job);
 }
 
-// True when the local cache still holds exactly the version Steam handed over.
-static bool CachedCopyIsCommitted(const PublishJob& job, const std::string& name) {
+// Whether the local cache still holds exactly the version Steam handed over. CantTell:
+// something has the copy open just now.
+enum class Cached { Yes, No, CantTell };
+static Cached CachedCopyIsCommitted(const PublishJob& job, const std::string& name) {
     const auto meta = job.uploadMeta->find(name);
     if (IsReservedBlobFilename(name) || meta == job.uploadMeta->end() || meta->second.sha.empty())
-        return false;
+        return Cached::No;
     const auto cached = LocalStorage::GetFileEntry(job.accountId, job.appId, name);
-    return cached && cached->sha == meta->second.sha;
+    if (!cached) return Cached::No;
+    if (cached->sha.empty()) return Cached::CantTell;
+    return cached->sha == meta->second.sha ? Cached::Yes : Cached::No;
 }
 
-// True when everything the cloud didn't take can still be sent from the local cache.
-static bool CanSendFromCache(const PublishJob& job) {
-    return std::all_of(job.unsent.begin(), job.unsent.end(),
-                       [&](const std::string& name) { return CachedCopyIsCommitted(job, name); });
+// Whether everything the cloud didn't take can still be sent from the local cache.
+static Cached CanSendFromCache(const PublishJob& job) {
+    Cached all = Cached::Yes;
+    for (const auto& name : job.unsent) {
+        const Cached one = CachedCopyIsCommitted(job, name);
+        if (one == Cached::No) return Cached::No;
+        if (one == Cached::CantTell) all = Cached::CantTell;
+    }
+    return all;
 }
 
 // Sends the files the cloud didn't take. Blobs are stored under their content's
@@ -2517,9 +2890,10 @@ static bool CanSendFromCache(const PublishJob& job) {
 static bool SendUnsentFiles(const PublishJob& job) {
     std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
     for (const auto& name : job.unsent) {
-        auto data = LocalStorage::ReadFile(job.accountId, job.appId, name);
+        std::vector<uint8_t> data;
         const auto meta = job.uploadMeta->find(name);
-        if (meta == job.uploadMeta->end() ||
+        if (LocalStorage::ReadFile(job.accountId, job.appId, name, data) != FileRead::Ok ||
+            meta == job.uploadMeta->end() ||
             FileUtil::SHA1(data.data(), data.size()) != meta->second.sha) return false;
         files.emplace_back(name, std::move(data));
     }
@@ -2549,7 +2923,7 @@ static void CarryWaitingCommit(PublishJob& job) {
     size_t carried = 0;
     for (const auto& name : *waiting.uploads) {
         if (replaced.count(name)) continue;
-        if (waiting.unsent.count(name) && !CachedCopyIsCommitted(waiting, name)) {
+        if (waiting.unsent.count(name) && CachedCopyIsCommitted(waiting, name) == Cached::No) {
             waiting.lost.insert(name);
             continue;
         }
@@ -2569,39 +2943,67 @@ static void CarryWaitingCommit(PublishJob& job) {
     }
     for (const auto& name : waiting.lost)
         if (!replaced.count(name)) job.lost.insert(name);
+    job.earlier = std::move(waiting.earlier);
+    if (waiting.tried) {
+        PublishJob::Earlier commit;
+        commit.cn = waiting.publishCN;
+        for (const auto& [name, meta] : *waiting.uploadMeta)
+            if (!waiting.evicted.count(name)) commit.shaOf[name] = meta.sha;
+        commit.deletes = *waiting.deletes;
+        commit.sentList = waiting.sentList;
+        job.earlier.push_back(std::move(commit));
+        constexpr size_t kKept = 20;
+        if (job.earlier.size() > kKept) job.earlier.erase(job.earlier.begin());
+    }
     if (carried)
         LOG("[NS] Publish app %u: CN %llu also carries %zu file(s) of CN %llu, which never "
             "reached the cloud", job.appId, (unsigned long long)job.publishCN, carried,
             (unsigned long long)waiting.publishCN);
 }
 
-// Another device saved after this commit was made, and its save stands. Goes back to
-// the CN this device last shared with the cloud, so the game's next upload is checked
-// against the newer cloud save and Steam can ask which to keep.
-static void ForgetCommit(const PublishJob& job, uint64_t cloudCN) {
-    LOG("[NS] app=%u: the cloud is at CN %llu, saved by another device, while this device's CN "
-        "%llu was made on CN %llu; keeping the cloud's save", job.appId,
-        (unsigned long long)cloudCN, (unsigned long long)job.publishCN,
-        (unsigned long long)job.baseCN);
+// Takes a dropped commit back on this device. Goes back to the CN this device last shared
+// with the cloud, so the game's next upload is checked against the newer cloud save and
+// Steam can ask which to keep. Safe to repeat: its list, which says that it was dropped, only
+// goes when all the rest is on the disk.
+static void TakeBackDroppedCommit(PublishJob job) {
     auto syncMtx = CloudStorage::AcquireAppSyncMutex(job.accountId, job.appId);
-    std::lock_guard<std::mutex> lock(*syncMtx);
+    auto lock = CoopYield::LockCooperatively(*syncMtx);
     // The working manifest would put these files into the next publish by itself.
-    auto manifest = CloudStorage::LoadLocalManifest(job.accountId, job.appId);
+    CloudStorage::Manifest manifest;
+    if (CloudStorage::ReadLocalManifest(job.accountId, job.appId, manifest) == FileRead::Unreadable)
+        return;
     for (const auto& [name, meta] : *job.uploadMeta) {
         const auto it = manifest.find(name);
         if (it != manifest.end() && it->second.sha == meta.sha) manifest.erase(it);
     }
-    CloudStorage::SaveManifestLocal(job.accountId, job.appId, manifest);
+    bool saved = CloudStorage::SaveManifestLocal(job.accountId, job.appId, manifest);
     // All of the other device's files, not only those changed since the CN Steam is at.
     // Else it would keep this commit's files next to them.
-    RequireFullList(job.accountId, job.appId);
-    CloudStorage::RemoveManifestSnapshots(job.accountId, job.appId, job.baseCN + 1, job.publishCN);
+    // Only once: when this is repeated, Steam can have taken it already.
+    if (!job.listRequired) {
+        job.listRequired = RequireFullList(job.accountId, job.appId);
+        saved &= job.listRequired && SavePendingPublish(job);
+    }
+    saved &= CloudStorage::RemoveManifestSnapshots(job.accountId, job.appId, job.baseCN + 1, job.publishCN);
     if (LocalStorage::GetChangeNumber(job.accountId, job.appId) == job.publishCN)
         LocalStorage::SetChangeNumber(job.accountId, job.appId, job.baseCN);
+    saved &= LocalStorage::IsChangeNumberSaved(job.accountId, job.appId);
     // Its upload markers would keep the other device's save from Steam.
-    PendingOpsJournal::RecordUploadBatchEnd(job.accountId, job.appId);
-    // Last: the commit counts as undecided until this is gone.
-    ClearPendingPublish(job.accountId, job.appId, job.publishCN);
+    saved &= PendingOpsJournal::RecordUploadBatchEnd(job.accountId, job.appId, job.publishCN);
+    if (saved) ClearPendingPublish(job.accountId, job.appId, job.publishCN);
+}
+
+// Another device saved after this commit was made, and its save stands. The decision is
+// written down before anything else changes: whatever is cut short after that is finished
+// later (FinishInterruptedCommit). As long as it can't be written, nothing is decided.
+static void ForgetCommit(PublishJob job, uint64_t cloudCN) {
+    job.dropped = true;
+    if (!SavePendingPublish(job)) return;
+    LOG("[NS] app=%u: the cloud is at CN %llu, saved by another device, while this device's CN "
+        "%llu was made on CN %llu; keeping the cloud's save", job.appId,
+        (unsigned long long)cloudCN, (unsigned long long)job.publishCN,
+        (unsigned long long)job.baseCN);
+    TakeBackDroppedCommit(job);
 }
 
 // Keeps files that only this device has as a "Not uploaded yet" save snapshot. False
@@ -2633,44 +3035,104 @@ static bool SnapshotUnpublishedCommit(const PublishJob& job) {
 
 // The cloud holds the commit now. Steam's later deltas start from the snapshot of the
 // local manifest at its CN: a file in there that the cloud lacks would be reported as
-// deleted, and Steam would delete the player's copy. Caller holds the app sync mutex.
-static void AlignManifestWithPublished(const PublishJob& job,
-                                       const CloudStorage::CloudAppState& published) {
+// deleted, and Steam would delete the player's copy. evicted: files of this commit that
+// went beyond the game's quota. True when all of this is on the disk, so that the commit's
+// list isn't needed any more; else NotePublishedLater() does the rest. Caller holds the app
+// sync mutex.
+static bool AlignManifestWithPublished(const PublishJob& job,
+                                       const CloudStorage::CloudAppState& published,
+                                       const std::vector<std::string>& evicted = {}) {
     const uint32_t accountId = job.accountId;
     const uint32_t appId = job.appId;
-    // Commits that only got there as part of this one have such snapshots too. When
-    // another device has built on this commit already, so has this commit itself.
+    // Up to 2.7.1, commits that only got there as part of this one have such snapshots too.
+    // When another device has built on this commit already, so has this commit itself.
     const bool exact = published.cn == job.publishCN;
-    CloudStorage::RemoveManifestSnapshots(accountId, appId, job.baseCN + 1,
-                                          exact ? job.publishCN - 1 : job.publishCN);
-    std::unordered_set<std::string> mine(job.lost);
-    if (exact) mine.insert(job.uploads->begin(), job.uploads->end());
+    CloudStorage::Manifest manifest;
+    if (CloudStorage::ReadLocalManifest(accountId, appId, manifest) == FileRead::Unreadable)
+        return false;
 
-    auto manifest = CloudStorage::LoadLocalManifest(accountId, appId);
+    // Else the manifest has the files of a newer commit already.
+    const bool newest = LocalStorage::GetChangeNumber(accountId, appId) == job.publishCN;
+    bool lost = false;
     std::unordered_map<std::string, std::string> outdated;
-    bool lost = false, changed = false;
-    for (auto it = manifest.begin(); it != manifest.end();) {
-        const auto cloud = published.files.find(it->first);
-        const bool missing = cloud == published.files.end();
-        if (mine.count(it->first) && (missing || it->second.sha != cloud->second.sha)) {
-            lost = true;
-            if (!missing) {
-                outdated[it->first] = HexOfBytes(cloud->second.sha);
-                it->second.sha = cloud->second.sha;
-                it->second.timestamp = cloud->second.timestamp;
-                it->second.size = cloud->second.size;
-                changed = true;
-            }
-        }
-        if (missing) changed = true;
-        it = missing ? manifest.erase(it) : std::next(it);
+    const auto setTo = [&](const std::string& name, const CloudStorage::FileEntry& there) {
+        auto& entry = manifest[name];
+        if (entry.sha != there.sha) entry = {there.sha, there.timestamp, there.size};
+    };
+    // The player's version of this file isn't there.
+    const auto noteLost = [&](const std::string& name) {
+        lost = true;
+        const auto there = published.files.find(name);
+        if (there == published.files.end()) return;
+        outdated[name] = HexOfBytes(there->second.sha);
+        setTo(name, there->second);
+    };
+    for (const auto& name : job.lost) noteLost(name);
+    for (const auto& name : *job.uploads) {
+        const auto meta = job.uploadMeta->find(name);
+        if (!exact || meta == job.uploadMeta->end() ||
+            std::find(evicted.begin(), evicted.end(), name) != evicted.end()) continue;
+        const auto there = published.files.find(name);
+        if (there == published.files.end() || there->second.sha != meta->second.sha)
+            noteLost(name);
+        else if (newest)
+            setTo(name, there->second);
     }
-    ForgetReplacedCopies(accountId, appId, published.files);   // some are uploaded now
-    if (lost) NoteLostFiles(accountId, appId, outdated);
-    if (!changed || !exact) return;
-    CloudStorage::SaveManifestLocal(accountId, appId, manifest);
-    if (LocalStorage::GetChangeNumber(accountId, appId) == job.publishCN)
-        CloudStorage::SaveManifestSnapshot(accountId, appId, job.publishCN);
+    for (auto it = manifest.begin(); it != manifest.end();) {
+        const auto there = published.files.find(it->first);
+        if (there == published.files.end()) {
+            it = manifest.erase(it);
+            continue;
+        }
+        if (it->second.sha == there->second.sha) it->second.cloudCn = published.cn;
+        ++it;
+    }
+    // First of all: it proves that the commit was published (LoadPendingPublish), and the rest
+    // follows from it. Without that, this device's next save would seem to be made before
+    // another device's.
+    if (exact && newest &&
+        !CloudStorage::SaveManifestSnapshot(accountId, appId, job.publishCN, manifest)) return false;
+    // Files that are left out aren't deleted, but a delta from an earlier CN would say so.
+    bool saved = CloudStorage::RemoveManifestSnapshots(accountId, appId, evicted.empty() ? job.baseCN + 1 : 1,
+                                                       exact ? job.publishCN - 1 : job.publishCN);
+    saved &= ForgetReplacedCopies(accountId, appId, published.files);   // some are uploaded now
+    if (lost) saved &= NoteLostFiles(accountId, appId, outdated);
+    if (exact) {
+        saved &= CloudStorage::SaveManifestLocal(accountId, appId, manifest);
+        // Else this commit would look like another device's from the next start on.
+        saved &= LocalStorage::IsChangeNumberSaved(accountId, appId);
+    }
+    return saved;
+}
+
+// For a commit that is known to be published, when that couldn't be noted completely: something
+// had one of the files open, or Steam ended. Needs no cloud.
+static void NotePublishedLater(const PublishJob& job) {
+    const uint32_t accountId = job.accountId;
+    const uint32_t appId = job.appId;
+    auto syncMtx = CloudStorage::AcquireAppSyncMutex(accountId, appId);
+    auto lock = CoopYield::LockCooperatively(*syncMtx);
+    CloudStorage::Manifest then;
+    if (CloudStorage::LoadManifestSnapshot(accountId, appId, job.publishCN, then) != FileRead::Ok) return;
+    bool saved = true;
+    const uint64_t localCN = LocalStorage::GetChangeNumber(accountId, appId);
+    if (localCN <= job.publishCN) {                // else a newer commit has noted its own
+        if (localCN < job.publishCN) LocalStorage::SetChangeNumber(accountId, appId, job.publishCN);
+        saved &= LocalStorage::IsChangeNumberSaved(accountId, appId);
+        saved &= CloudStorage::RemoveManifestSnapshots(accountId, appId, job.baseCN + 1, job.publishCN - 1);
+        saved &= ForgetReplacedCopies(accountId, appId, then);
+        if (!job.lost.empty()) {
+            std::unordered_map<std::string, std::string> outdated;
+            for (const auto& name : job.lost) {
+                const auto there = then.find(name);
+                if (there != then.end()) outdated[name] = HexOfBytes(there->second.sha);
+            }
+            saved &= NoteLostFiles(accountId, appId, outdated);
+        }
+        saved &= CloudStorage::SaveManifestLocal(accountId, appId, then);
+    }
+    saved &= PendingOpsJournal::RecordUploadBatchEnd(accountId, appId, job.publishCN);
+    if (saved) ClearPendingPublish(accountId, appId, job.publishCN);
 }
 
 // Delay step between publish attempts, and how long an app waits before another
@@ -2689,19 +3151,21 @@ enum class PublishOutcome {
 // Runs on a background thread. When this call itself published, *outBase gets the
 // cloud state it replaced, *outPublished the state it uploaded (both for save
 // snapshots), and *outDidPublish is true. When overtaken, *outBase gets the other
-// device's state.
-PublishOutcome RunPublish(const PublishJob& job,
+// device's state. *outNoted: published, and this device has noted all that follows from it.
+PublishOutcome RunPublish(PublishJob& job, bool* outNoted,
                           CloudStorage::CloudAppState* outBase = nullptr,
                           CloudStorage::CloudAppState* outPublished = nullptr,
                           bool* outDidPublish = nullptr) {
+    *outNoted = false;
     if (outDidPublish) *outDidPublish = false;
     const uint32_t accountId = job.accountId;
     const uint32_t appId = job.appId;
     const uint64_t publishCN = job.publishCN;
     const auto alreadyThere = [&](const CloudStorage::CloudAppState& state) {
-        AlignManifestWithPublished(job, state);
+        *outNoted = AlignManifestWithPublished(job, state, {job.evicted.begin(), job.evicted.end()});
         NoteOwnPublish(accountId, appId, publishCN);
-        PendingOpsJournal::RecordUploadBatchEnd(accountId, appId);
+        const bool ended = PendingOpsJournal::RecordUploadBatchEnd(accountId, appId, publishCN);
+        if (state.cn == publishCN) *outNoted &= ended;       // else there is no proof for later
         return PublishOutcome::Published;
     };
     bool filesSent = job.unsent.empty();
@@ -2721,13 +3185,20 @@ PublishOutcome RunPublish(const PublishJob& job,
             // whether it does must not depend on being able to send them.
             auto seen = CloudStorage::FetchCloudState(accountId, appId);
             const bool cloudHasState = seen.status == CloudStorage::StateFetchStatus::Ok;
+            if (cloudHasState) FindEarlierCommit(job, seen.state);
             if (cloudHasState && IsOvertaken(seen.state, job)) {
                 if (outBase) *outBase = std::move(seen.state);
                 return PublishOutcome::Overtaken;
             }
             const bool there = cloudHasState && StateHoldsCommit(seen.state, job);
             if (job.partial && !there) return PublishOutcome::Failed;   // waits for the next batch
-            if (!there && !CanSendFromCache(job)) {
+            const Cached sendable = there ? Cached::Yes : CanSendFromCache(job);
+            if (sendable == Cached::CantTell) {
+                LOG("[NS] CompleteBatch(pub): publish %d/%d for app %u: a file to be sent can't be "
+                    "read now", attempt, kMaxAttempts, appId);
+                continue;
+            }
+            if (sendable == Cached::No) {
                 LOG("[NS] CompleteBatch(pub) app %u: some files of CN %llu changed or left the "
                     "cache since their upload failed; not publishing (the next upload will)",
                     appId, (unsigned long long)publishCN);
@@ -2762,6 +3233,7 @@ PublishOutcome RunPublish(const PublishJob& job,
                 appId, (unsigned long long)publishCN);
         }
         // Never replace what another device saved since the commit was made.
+        FindEarlierCommit(job, publishState);
         if (IsOvertaken(publishState, job)) {
             if (outBase) *outBase = std::move(publishState);
             return PublishOutcome::Overtaken;
@@ -2793,7 +3265,11 @@ PublishOutcome RunPublish(const PublishJob& job,
         mergeIn.cloudCn = publishState.cn;
         mergeIn.localCn = localCN;
         if (publishState.cn < localCN) {
-            for (const auto& [name, me] : CloudStorage::LoadLocalManifest(accountId, appId)) {
+            CloudStorage::Manifest local;
+            if (CloudStorage::ReadLocalManifest(accountId, appId, local) == FileRead::Unreadable)
+                continue;                         // without its files they would be left out
+            for (const auto& [name, me] : local) {
+                if (me.cloudCn && me.cloudCn <= publishState.cn) continue;   // deleted there since
                 CloudIntercept::BatchFileMeta bm;
                 bm.sha = me.sha;
                 bm.timestamp = me.timestamp;
@@ -2803,6 +3279,7 @@ PublishOutcome RunPublish(const PublishJob& job,
         }
         mergeIn.deletes = *job.deletes;
         mergeIn.filePlatforms = *job.filePlatforms;
+        bool allKnown = true;
         for (const auto& filename : *job.uploads) {
             if (IsReservedBlobFilename(filename)) continue;
             CloudIntercept::BatchFileMeta bm;
@@ -2814,6 +3291,7 @@ PublishOutcome RunPublish(const PublishJob& job,
             } else {
                 auto entry = LocalStorage::GetFileEntry(accountId, appId, filename);
                 if (!entry.has_value()) continue;
+                allKnown &= !entry->sha.empty();
                 bm.sha = entry->sha;
                 bm.timestamp = entry->timestamp;
                 bm.size = entry->rawSize;
@@ -2821,6 +3299,7 @@ PublishOutcome RunPublish(const PublishJob& job,
             mergeIn.uploads.push_back(filename);
             mergeIn.uploadMeta[filename] = std::move(bm);
         }
+        if (!allKnown) continue;                  // one of them can't be read now
 
         size_t cloudBefore = publishState.files.size();
         publishState.files = CloudIntercept::MergeBatchIntoPublishState(
@@ -2865,6 +3344,25 @@ PublishOutcome RunPublish(const PublishJob& job,
 
         publishState.cn = publishCN;
         if (job.buildId) publishState.appBuildId = *job.buildId;
+        // From now on it can be there without an answer: written down first.
+        std::unordered_set<std::string> leftOut;
+        for (const auto& name : evicted)
+            if (job.uploadMeta->count(name)) leftOut.insert(name);
+        std::string sentList = CanTellFromFiles(job, leftOut) ? "" : FingerprintOf(publishState);
+        if (!job.tried || leftOut != job.evicted || sentList != job.sentList) {
+            const bool triedBefore = std::exchange(job.tried, true);
+            job.evicted.swap(leftOut);
+            job.sentList.swap(sentList);
+            // Unless there is no list of it anyway: then now is the only chance.
+            if (!SavePendingPublish(job) && HasPendingPublishFor(accountId, appId, publishCN)) {
+                job.tried = triedBefore;
+                job.evicted.swap(leftOut);
+                job.sentList.swap(sentList);
+                LOG("[NS] CompleteBatch(pub): publish %d/%d for app %u: can't write down that it is "
+                    "tried", attempt, kMaxAttempts, appId);
+                continue;
+            }
+        }
         CloudStorage::CloudAppState attemptPublished;
         if (CloudStorage::PublishCloudState(accountId, appId, publishState,
                                             /*lockOnly=*/false, &attemptPublished,
@@ -2873,22 +3371,14 @@ PublishOutcome RunPublish(const PublishJob& job,
                 attempt, kMaxAttempts, appId, (unsigned long long)publishCN);
             if (outBase) *outBase = std::move(attemptBase);
             if (outDidPublish) *outDidPublish = true;
-            if (!evicted.empty()) {
-                auto m = CloudStorage::LoadLocalManifest(accountId, appId);
-                for (const auto& name : evicted) {
-                    m.erase(name);
-                    CloudStorage::DeleteBlobStaged(accountId, appId, name);
-                }
-                CloudStorage::SaveManifestLocal(accountId, appId, m);
-                // Else a later delta from here reports them as deleted, and Steam
-                // deletes the player's copies.
-                if (localCN == publishCN)
-                    CloudStorage::SaveManifestSnapshot(accountId, appId, publishCN);
-            }
-            AlignManifestWithPublished(job, attemptPublished);
+            for (const auto& name : evicted)
+                CloudStorage::DeleteBlobStaged(accountId, appId, name);
+            // Without the evicted files, too: else a later delta from here reports them as
+            // deleted, and Steam deletes the player's copies.
+            *outNoted = AlignManifestWithPublished(job, attemptPublished, evicted);
             if (outPublished) *outPublished = std::move(attemptPublished);
             NoteOwnPublish(accountId, appId, publishCN);
-            PendingOpsJournal::RecordUploadBatchEnd(accountId, appId);
+            *outNoted &= PendingOpsJournal::RecordUploadBatchEnd(accountId, appId, publishCN);
             return PublishOutcome::Published;
         }
         LOG("[NS] CompleteBatch(pub): publish %d/%d failed for app %u",
@@ -2926,12 +3416,12 @@ void StartPublish(PublishJob job) {
             return;
         }
         CloudStorage::CloudAppState snapBase, snapPublished;
-        bool didPublish = false;
+        bool didPublish = false, noted = false;
         auto outcome = PublishOutcome::Failed;
         try {
             {
                 CloudProviderPriority::CriticalScope saves;   // publishing a save goes before everything
-                outcome = RunPublish(job, &snapBase, &snapPublished, &didPublish);
+                outcome = RunPublish(job, &noted, &snapBase, &snapPublished, &didPublish);
             }
             // Before the barrier opens: Steam then downloads the other device's files over
             // the cached ones. Only dropped once a snapshot has them, which a shutdown can
@@ -2939,7 +3429,8 @@ void StartPublish(PublishJob job) {
             if (outcome == PublishOutcome::Overtaken && SnapshotUnpublishedCommit(job) &&
                 !CloudStorage::IsShuttingDown())
                 ForgetCommit(job, snapBase.cn);
-            if (outcome == PublishOutcome::Published)
+            // Else the next launch finds the commit in the cloud, and notes the rest then.
+            if (outcome == PublishOutcome::Published && noted)
                 ClearPendingPublish(job.accountId, job.appId, job.publishCN);
         } catch (const std::exception& e) {
             LOG("[NS] CompleteBatch(pub) app %u: publish threw: %s; the commit keeps waiting",
@@ -2958,9 +3449,9 @@ void StartPublish(PublishJob job) {
         try {
             auto snapMtx = SaveSnapshots::AppMutex(job.accountId, job.appId);
             std::lock_guard<std::mutex> snapLock(*snapMtx);
-            if (didPublish)
-                SaveSnapshots::CaptureAfterPublish(job.accountId, job.appId,
-                                                   snapBase, snapPublished);
+            if (didPublish && !SaveSnapshots::CaptureAfterPublish(job.accountId, job.appId,
+                                                                  snapBase, snapPublished))
+                return;       // the replaced save is only in the cloud: leave its blobs there
             CloudStorage::GarbageCollectBlobs(job.accountId, job.appId);
         } catch (const std::exception& e) {
             LOG("[NS] CompleteBatch(pub) app %u: housekeeping threw: %s", job.appId, e.what());
@@ -2970,15 +3461,23 @@ void StartPublish(PublishJob job) {
     }).detach();
 }
 
-// A crash or a full disk right after the list was saved leaves the local CN behind it.
-// Steam has the files at that CN, so it is this device's CN all the same.
+// Whatever a crash, a full disk or a file in use has left half done.
 static void FinishInterruptedCommit(uint32_t accountId, uint32_t appId) {
-    std::lock_guard<std::mutex> starting(g_batchStartingMutex);
-    if (CloudStorage::IsPublishPending(accountId, appId)) return;   // it may be going back
     PublishJob waiting;
-    if (LoadPendingPublish(accountId, appId, waiting) &&
-        waiting.publishCN > LocalStorage::GetChangeNumber(accountId, appId))
-        LocalStorage::SetChangeNumber(accountId, appId, waiting.publishCN);
+    {
+        std::lock_guard<std::mutex> starting(g_batchStartingMutex);
+        if (CloudStorage::IsPublishPending(accountId, appId)) return;   // it may be going back
+        // Once its list is saved, a commit counts: Steam has the files at that CN.
+        if (LoadPendingPublish(accountId, appId, waiting)) {
+            if (waiting.publishCN > LocalStorage::GetChangeNumber(accountId, appId))
+                LocalStorage::SetChangeNumber(accountId, appId, waiting.publishCN);
+            return;
+        }
+        waiting = PublishJob();
+        if (!LoadPublishNote(accountId, appId, waiting)) return;
+    }
+    if (waiting.dropped) TakeBackDroppedCommit(waiting);
+    else NotePublishedLater(waiting);
 }
 
 // The last CN this device had in common with the cloud: a waiting commit isn't. Steam
@@ -2987,10 +3486,8 @@ static uint64_t LastSharedCN(uint32_t accountId, uint32_t appId) {
     const uint64_t localCN = LocalStorage::GetChangeNumber(accountId, appId);
     PublishJob waiting;
     if (LoadPendingPublish(accountId, appId, waiting) && waiting.publishCN == localCN)
-        return waiting.baseCN;
-    std::lock_guard<std::mutex> lock(g_steamCNMutex);
-    const auto steam = g_steamCN.find(MakeAppAccountKey(accountId, appId));
-    return steam == g_steamCN.end() ? localCN : (std::max)(localCN, steam->second);
+        return (std::max)(waiting.baseCN, OwnPublishedCN(accountId, appId));
+    return (std::max)(localCN, SteamCN(MakeAppAccountKey(accountId, appId)));
 }
 
 // Called with a definite cloud CN before relying on the local one. When the cloud has
@@ -3063,6 +3560,11 @@ void MaybeStartCatchUpPublish(uint32_t accountId, uint32_t appId,
         return;
     }
     if (job.partial) return;            // waits for the batch that completes it
+    // A later upload was cut off: first it must become the waiting commit (NoteCutOffUpload), or
+    // it would find this one in the cloud and take it for another device's.
+    if (!PendingOpsJournal::IsReadable(accountId, appId)) return;
+    const auto cutOff = PendingOpsJournal::InterruptedUpload(accountId, appId);
+    if (cutOff && cutOff->cn > job.publishCN) return;
     // Only onto the state the commit was made on, or a cloud that has none. Past it,
     // another device saved (SettleWaitingCommit); an older one is another provider's.
     if (cloudCN != 0 && cloudCN != job.baseCN) return;
@@ -3096,7 +3598,13 @@ static void CommitBatchLocally(
     // Cooperative acquire: hard lock_guard would block BMainLoop past the 15s watchdog.
     auto syncMtx = CloudStorage::AcquireAppSyncMutex(accountId, appId);
     auto lock = CoopYield::LockCooperatively(*syncMtx);
-    auto localManifest = CloudStorage::LoadLocalManifest(accountId, appId);
+    LocalStorage::SetChangeNumber(accountId, appId, cn);
+    CloudStorage::Manifest localManifest;
+    if (CloudStorage::ReadLocalManifest(accountId, appId, localManifest) == FileRead::Unreadable) {
+        LOG("[NS] CompleteBatch app=%u: local CN advanced to %llu; the manifest can't be read now",
+            appId, (unsigned long long)cn);
+        return;                        // BeginBatch could, so this shouldn't happen
+    }
     for (const auto& filename : deletes)
         localManifest.erase(filename);
     for (const auto& filename : uploads) {
@@ -3114,11 +3622,14 @@ static void CommitBatchLocally(
             me.timestamp = entry->timestamp;
             me.size = entry->rawSize;
         }
+        me.cloudCn = 0;
         localManifest[filename] = std::move(me);
     }
-    LocalStorage::SetChangeNumber(accountId, appId, cn);
     CloudStorage::SaveManifestLocal(accountId, appId, localManifest);
-    CloudStorage::SaveManifestSnapshot(accountId, appId, cn);
+    // With a cloud, once the commit is there (AlignManifestWithPublished): Steam's deltas
+    // must not start from files that another device's save may still replace.
+    if (!CloudStorage::IsCloudActive() && !CloudStorage::IsSignedOut())
+        CloudStorage::SaveManifestSnapshot(accountId, appId, cn);
     LOG("[NS] CompleteBatch app=%u: local CN advanced to %llu + manifest saved",
         appId, (unsigned long long)cn);
 }
@@ -3137,6 +3648,8 @@ static PublishJob JobForBatch(uint32_t accountId, uint32_t appId, const UploadBa
     *job.filePlatforms = batch.filePlatforms;
     job.uploads->assign(batch.uploads.begin(), batch.uploads.end());
     job.deletes->assign(batch.deletes.begin(), batch.deletes.end());
+    job.lost = batch.failed;
+    job.tried = CloudStorage::IsCloudActive();
     return job;
 }
 
@@ -3146,27 +3659,126 @@ static PublishJob JobForBatch(uint32_t accountId, uint32_t appId, const UploadBa
 static bool SaveWaitingCommit(PublishJob& job) {
     if (!CloudStorage::IsCloudActive() && !CloudStorage::IsSignedOut()) return false;
     CarryWaitingCommit(job);
-    return CanSendFromCache(job) && SavePendingPublish(job);
+    return CanSendFromCache(job) != Cached::No && SavePendingPublish(job);
 }
 
-// These files didn't reach the cloud, and this device can't send them later.
+// These files didn't reach the cloud, and this device can't send them later. Unless they are
+// published after all, that is.
 static void NoteLostUploads(uint32_t accountId, uint32_t appId, const UploadBatchState& batch) {
     if (!CloudStorage::IsCloudActive() && !CloudStorage::IsSignedOut()) return;   // no cloud set up
     // BeginBatch has noted which versions the cloud has of them.
     const auto manifest = CloudStorage::LoadLocalManifest(accountId, appId);
     std::unordered_map<std::string, std::string> outdated;
-    for (const auto& name : batch.uploads) {
-        const auto there = manifest.find(name);
-        if (there != manifest.end()) outdated[name] = HexOfBytes(there->second.sha);
+    for (const auto* names : {&batch.uploads, &batch.failed}) {
+        for (const auto& name : *names) {
+            const auto there = manifest.find(name);
+            if (there != manifest.end()) outdated[name] = HexOfBytes(there->second.sha);
+        }
     }
     NoteLostFiles(accountId, appId, outdated);
+    PendingOpsJournal::KeepUploadEntry(accountId, appId);   // see NoteCutOffUpload
+    // Steam now has a CN that the cloud never had. This is the last one they shared.
+    if (LocalStorage::GetChangeNumber(accountId, appId) < batch.baseCN)
+        LocalStorage::SetChangeNumber(accountId, appId, batch.baseCN);
+}
+
+// Steam has handed over files that no list tells of: it couldn't be written, because the disk
+// was full for example, or Steam was killed right then. Steam can count them as synced. Only
+// the journal says which files it was about, and the cached copies what they were. They become
+// a waiting commit after all. cloud: the files there, if that is known.
+// batchStarts: called for the next batch, which carries them. False when that can't be done now:
+// the cloud's older files must not be offered then.
+static bool NoteCutOffUpload(uint32_t accountId, uint32_t appId,
+                             const CloudStorage::Manifest* cloud, bool batchStarts) {
+    if (!CloudStorage::IsCloudActive() && !CloudStorage::IsSignedOut()) return true;   // no cloud set up
+    const auto upload = PendingOpsJournal::InterruptedUpload(accountId, appId);
+    if (!upload || upload->cn == 0) return true;
+    PublishJob older;
+    {
+        std::lock_guard<std::mutex> starting(g_batchStartingMutex);
+        if ((!batchStarts && g_batchStarting.count(MakeAppAccountKey(accountId, appId))) ||
+            BatchTracker_ActiveId(accountId, appId) != 0 ||
+            CloudStorage::IsPublishPending(accountId, appId)) return true;        // still going on
+        if (LoadPublishNote(accountId, appId, older) && older.publishCN >= upload->cn) return true;
+    }
+    CloudStorage::Manifest manifest, then;
+    const FileRead published = CloudStorage::LoadManifestSnapshot(accountId, appId, upload->cn, then);
+    if (published == FileRead::Unreadable) return false;
+    if (CloudStorage::ReadLocalManifest(accountId, appId, manifest) == FileRead::Unreadable) return false;
+    PublishJob job;
+    job.accountId = accountId;
+    job.appId = appId;
+    job.publishCN = upload->cn;
+    job.baseCN = upload->baseCn;
+    // Steam only has its number when it handed over everything.
+    job.partial = SteamCN(MakeAppAccountKey(accountId, appId)) != upload->cn;
+    const std::unordered_set<std::string> announced(upload->uploads.begin(), upload->uploads.end());
+    bool complete = false;
+    const auto copies = LocalStorage::GetFileList(accountId, appId, &complete);
+    if (!complete) return false;
+    if (published == FileRead::Ok) {
+        // It may have been published, and only its end couldn't be noted. 2.7.1 can have left
+        // such a file of another commit.
+        bool holds = announced.empty();
+        for (const auto& copy : copies) {
+            const auto there = announced.count(copy.filename) ? then.find(copy.filename) : then.end();
+            if (there == then.end()) continue;     // over quota
+            holds = there->second.sha == copy.sha;
+            if (!holds) break;
+        }
+        for (const auto& name : upload->deletes) holds &= then.count(name) == 0;
+        if (holds) {
+            PendingOpsJournal::RecordUploadBatchEnd(accountId, appId, upload->cn);
+            return true;
+        }
+    }
+    for (const auto& copy : copies) {
+        const std::string& name = copy.filename;
+        // Other copies can be of saves that were deleted on another device since.
+        if (IsReservedBlobFilename(name) || !announced.count(name)) continue;
+        const auto known = manifest.find(name);
+        // Known to have been in the cloud still when the upload started. (Before that, another
+        // version can have replaced it.)
+        if (known != manifest.end() && known->second.sha == copy.sha && known->second.cloudCn != 0 &&
+            known->second.cloudCn != CloudStorage::ManifestEntry::kNotRecorded &&
+            known->second.cloudCn >= upload->baseCn) continue;
+        const auto waits = older.uploadMeta->find(name);
+        if (waits != older.uploadMeta->end() && waits->second.sha == copy.sha) continue;
+        if (cloud) {
+            const auto there = cloud->find(name);
+            if (there != cloud->end() && there->second.sha == copy.sha) continue;
+        }
+        job.uploads->push_back(name);
+        job.unsent.insert(name);
+        auto& meta = (*job.uploadMeta)[name];
+        meta.sha = copy.sha;
+        meta.size = copy.rawSize;
+        meta.timestamp = copy.timestamp;
+    }
+    for (const auto& name : upload->deletes)
+        if (!cloud || cloud->count(name) || older.uploadMeta->count(name)) job.deletes->push_back(name);
+    if (!job.uploads->empty() || !job.deletes->empty()) {
+        LOG("[NS] app=%u: an upload (CN %llu, made on CN %llu) ended without a list; its %zu "
+            "upload(s), %zu delete(s) are waiting now%s", appId, (unsigned long long)job.publishCN,
+            (unsigned long long)job.baseCN, job.uploads->size(), job.deletes->size(),
+            job.partial ? ", for the next batch" : "");
+        if (!SaveWaitingCommit(job)) return false;
+        CommitBatchLocally(accountId, appId, job.publishCN, *job.uploads, *job.deletes, *job.uploadMeta);
+    }
+    PendingOpsJournal::RecordUploadBatchEnd(accountId, appId, upload->cn);
+    return true;
 }
 
 // Steam reported the batch as failed, but it may already count the files it handed
 // over as synced and not send them again. A complete set is published after all; a
 // partial one waits for the next batch, because alone it could be half a save.
 static void KeepFailedBatch(uint32_t accountId, uint32_t appId, const UploadBatchState& batch) {
-    if (batch.uploads.empty() && batch.deletes.empty()) return;
+    if (batch.uploads.empty() && batch.deletes.empty()) {
+        if (!batch.failed.empty()) NoteLostUploads(accountId, appId, batch);
+        // Nothing was handed over: Steam still has it all to send, and the cached copies are older.
+        else PendingOpsJournal::RecordUploadBatchEnd(accountId, appId, batch.assignedCN);
+        return;
+    }
     PersistDirtyFileTokens(accountId, appId);
     PublishJob job = JobForBatch(accountId, appId, batch);
     job.unsent.insert(batch.uploads.begin(), batch.uploads.end());
@@ -3301,12 +3913,19 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
         std::chrono::steady_clock::now() - tPromote).count();
     LOG("[NS] CompleteBatch app=%u: promote done in %lldms (ok=%d)",
         appId, (long long)promoteMs, *promoteOk ? 1 : 0);
+    // Steam made this on the full list it needed, so it has taken that. From now on it has this CN.
+    UpdateOutdatedCopies(accountId, appId, [&](OutdatedCopies& o) {
+        if (!o.fullListDue || o.fullListCn == 0 || o.fullListCn != batch.baseCN) return false;
+        o.fullListCn = newCN;
+        o.hadThatCn = false;
+        return true;
+    });
     PublishJob job = JobForBatch(accountId, appId, batch);
     if (!*promoteOk) job.unsent.insert(uploads->begin(), uploads->end());
     // On disk before the local CN moves: a commit without its list would be forgotten,
     // and Steam offered the cloud's older files.
     const bool saved = SaveWaitingCommit(job);
-    if (!saved) NoteLostUploads(accountId, appId, batch);   // until they are published after all
+    if (!saved) NoteLostUploads(accountId, appId, batch);
     if (!*promoteOk && !saved) {
         LOG("[NS] CompleteBatch app=%u: staged promotion failed and the files can't be sent "
             "later either; leaving CN unchanged", appId);
@@ -3317,8 +3936,10 @@ RpcResult HandleCompleteBatch(uint32_t appId, const std::vector<PB::Field>& reqB
     }
 
     // Advance the local CN/manifest: the blobs are durable, or are sent from the cache
-    // until they are. Steam has the files at this CN either way.
-    CommitBatchLocally(accountId, appId, newCN, *uploads, *deletes, batch.uploadMeta);
+    // until they are. Steam has the files at this CN either way. An older commit whose list
+    // couldn't be replaced stays the one that is waiting, until this one is in the cloud.
+    if (saved || !HasPendingPublishFor(accountId, appId, LocalStorage::GetChangeNumber(accountId, appId)))
+        CommitBatchLocally(accountId, appId, newCN, *uploads, *deletes, batch.uploadMeta);
 
     // Deferred to background thread: cloud state publish. RunPublish holds the logic
     // shared with the catch-up publish (MaybeStartCatchUpPublish).
@@ -3361,6 +3982,7 @@ RpcResult HandleFileDownload(uint32_t appId, const std::vector<PB::Field>& reqBo
         LOG("[NS-DL] FileDownload app=%u REJECTED: empty filename after token strip", appId);
         return PB::Writer();
     }
+    ForgetToldFile(MakeAppAccountKey(accountId, appId), cleanName);
     std::string urlPath = "/download/" + std::to_string(accountId) + "/" + std::to_string(appId)
         + "/" + HttpUtil::UrlEncode(cleanName, true);
 
@@ -3369,6 +3991,11 @@ RpcResult HandleFileDownload(uint32_t appId, const std::vector<PB::Field>& reqBo
 
     // A version still waiting to reach the cloud is newer than the one there, and it is
     // the one the changelist lists (ApplyWaitingCommit).
+    if (!IsPendingPublishKnown(accountId, appId) ||
+        !LocalStorage::IsChangeNumberKnown(accountId, appId)) {
+        LOG("[NS-DL] FileDownload app=%u: can't tell now whether a newer version is waiting", appId);
+        return RpcResult(PB::Writer(), kEResultFail);
+    }
     PublishJob waiting;
     if (LoadPendingPublish(accountId, appId, waiting) &&
         waiting.publishCN == LocalStorage::GetChangeNumber(accountId, appId)) {

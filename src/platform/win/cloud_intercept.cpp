@@ -4482,6 +4482,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         auto oldRootPath = FileUtil::Utf8ToPath(oldRoot);
         if (std::filesystem::is_directory(oldRootPath, ec)) {
             int migrated = 0, skipped = 0;
+            bool allMoved = true;
             std::string oldRootPrefix = FileUtil::MakePathPrefix(FileUtil::PathToUtf8(oldRootPath));
             std::filesystem::recursive_directory_iterator it(oldRootPath, ec);
             const std::filesystem::recursive_directory_iterator end;
@@ -4503,15 +4504,17 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
                             std::error_code mvEc;
                             std::filesystem::rename(entry.path(), dest, mvEc);
                             if (!mvEc) migrated++;
+                            else allMoved = false;
                         }
                     }
                 }
                 std::error_code stepEc;
                 it.increment(stepEc);
-                if (stepEc) break;
+                if (stepEc) { allMoved = false; break; }
             }
+            // What couldn't be moved now is moved at the next start.
             std::error_code rmEc;
-            std::filesystem::remove_all(oldRootPath, rmEc);
+            if (allMoved && !ec) std::filesystem::remove_all(oldRootPath, rmEc);
             if (migrated > 0 || skipped > 0)
                 LOG("[NS] Migrated legacy blobs/ -> storage/: %d files moved, %d already existed (skipped)", migrated, skipped);
         }

@@ -54,19 +54,25 @@ void TokenStore_Init(const std::string& localRoot, ICloudProvider* provider) {
 bool SaveRootTokens(uint32_t accountId, uint32_t appId,
                     const std::unordered_set<std::string>& tokens) {
     std::lock_guard<std::mutex> persistLock(g_tokenPersistMutex);
-    if (LocalMetadataStore::LoadRootTokens(accountId, appId) == tokens) {
+    std::unordered_set<std::string> saved;
+    if (LocalMetadataStore::ReadRootTokens(accountId, appId, saved) == FileRead::Unreadable) {
+        LOG("[TokenStore] SaveRootTokens app %u: the saved ones can't be read now; keeping them", appId);
+        return false;
+    }
+    if (saved == tokens) {
         LOG("[TokenStore] SaveRootTokens app %u: unchanged, skipping persist/upload", appId);
         return true;
     }
-    bool localOk = LocalMetadataStore::SaveRootTokens(accountId, appId, tokens);
-
-    if (localOk) QueueRootTokens(accountId, appId, tokens);
+    // Not on the disk yet: they count all the same, and other devices need them too.
+    const bool localOk = LocalMetadataStore::SaveRootTokens(accountId, appId, tokens);
+    QueueRootTokens(accountId, appId, tokens);
     return localOk;
 }
 
 std::unordered_set<std::string> LoadRootTokens(uint32_t accountId, uint32_t appId) {
-    auto localTokens = LocalMetadataStore::LoadRootTokens(accountId, appId);
-    if (!localTokens.empty() || !g_tokenProvider || !g_tokenProvider->IsAuthenticated())
+    std::unordered_set<std::string> localTokens;
+    if (LocalMetadataStore::ReadRootTokens(accountId, appId, localTokens) == FileRead::Unreadable ||
+        !localTokens.empty() || !g_tokenProvider || !g_tokenProvider->IsAuthenticated())
         return localTokens;
 
     InflightSyncScope guard;
@@ -90,10 +96,8 @@ std::unordered_set<std::string> LoadRootTokens(uint32_t accountId, uint32_t appI
 
     if (cloudTokens.empty()) return localTokens;
 
-    if (!LocalMetadataStore::SaveRootTokens(accountId, appId, cloudTokens)) {
+    if (!LocalMetadataStore::SaveRootTokens(accountId, appId, cloudTokens))
         LOG("[TokenStore] LoadRootTokens app %u: failed to persist cloud token fallback locally", appId);
-        return localTokens;
-    }
 
     if (usedLegacyRootTokens) {
         std::string cleaned;
@@ -113,7 +117,13 @@ bool SaveFileTokens(uint32_t accountId, uint32_t appId,
                     const std::unordered_map<std::string, std::string>& fileTokens) {
     std::lock_guard<std::mutex> persistLock(g_tokenPersistMutex);
 
-    auto validRootTokens = LocalMetadataStore::LoadRootTokens(accountId, appId);
+    std::unordered_set<std::string> validRootTokens;
+    std::unordered_map<std::string, std::string> saved;
+    if (LocalMetadataStore::ReadRootTokens(accountId, appId, validRootTokens) == FileRead::Unreadable ||
+        LocalMetadataStore::ReadFileTokens(accountId, appId, saved, validRootTokens) == FileRead::Unreadable) {
+        LOG("[TokenStore] SaveFileTokens app %u: the saved ones can't be read now; keeping them", appId);
+        return false;
+    }
 
     // Filter: only entries whose root token is valid, or internal metadata files.
     std::unordered_map<std::string, std::string> filteredTokens;
@@ -132,14 +142,13 @@ bool SaveFileTokens(uint32_t accountId, uint32_t appId,
         LOG("[TokenStore] SaveFileTokens app %u: rejected %zu entries with invalid root tokens",
             appId, rejectedCount);
 
-    if (LocalMetadataStore::LoadFileTokens(accountId, appId, validRootTokens) == filteredTokens) {
+    if (saved == filteredTokens) {
         LOG("[TokenStore] SaveFileTokens app %u: unchanged, skipping persist/upload", appId);
         return true;
     }
 
-    bool localOk = LocalMetadataStore::SaveFileTokens(accountId, appId, filteredTokens, validRootTokens);
-
-    if (localOk) QueueFileTokens(accountId, appId, filteredTokens);
+    const bool localOk = LocalMetadataStore::SaveFileTokens(accountId, appId, filteredTokens, validRootTokens);
+    QueueFileTokens(accountId, appId, filteredTokens);
     return localOk;
 }
 
@@ -152,8 +161,9 @@ void UploadTokensAgain(uint32_t accountId, uint32_t appId) {
 }
 
 std::unordered_map<std::string, std::string> LoadFileTokens(uint32_t accountId, uint32_t appId) {
-    auto localFileTokens = LocalMetadataStore::LoadFileTokens(accountId, appId);
-    if (!localFileTokens.empty() || !g_tokenProvider || !g_tokenProvider->IsAuthenticated())
+    std::unordered_map<std::string, std::string> localFileTokens;
+    if (LocalMetadataStore::ReadFileTokens(accountId, appId, localFileTokens) == FileRead::Unreadable ||
+        !localFileTokens.empty() || !g_tokenProvider || !g_tokenProvider->IsAuthenticated())
         return localFileTokens;
 
     InflightSyncScope guard;
@@ -186,10 +196,8 @@ std::unordered_map<std::string, std::string> LoadFileTokens(uint32_t accountId, 
 
     if (cloudFileTokens.empty()) return localFileTokens;
 
-    if (!LocalMetadataStore::SaveFileTokens(accountId, appId, cloudFileTokens)) {
+    if (!LocalMetadataStore::SaveFileTokens(accountId, appId, cloudFileTokens))
         LOG("[TokenStore] LoadFileTokens app %u: failed to persist cloud token fallback locally", appId);
-        return localFileTokens;
-    }
 
     if (usedLegacyFileTokens) {
         std::string cleaned;

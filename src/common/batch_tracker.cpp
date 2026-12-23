@@ -53,8 +53,18 @@ void BatchTracker_RecordUpload(uint32_t accountId, uint32_t appId,
     auto it = g_activeUploadBatches.find(key);
     if (it == g_activeUploadBatches.end()) return;
     it->second.deletes.erase(filename);
+    it->second.failed.erase(filename);
     it->second.uploads.insert(filename);
     it->second.uploadMeta[filename] = { sha, size, timestamp };
+}
+
+void BatchTracker_RecordFailed(uint32_t accountId, uint32_t appId, const std::string& filename) {
+    std::lock_guard<std::mutex> lock(g_uploadBatchMutex);
+    auto it = g_activeUploadBatches.find(MakeAppAccountKey(accountId, appId));
+    if (it == g_activeUploadBatches.end()) return;
+    it->second.uploads.erase(filename);
+    it->second.uploadMeta.erase(filename);
+    it->second.failed.insert(filename);
 }
 
 void BatchTracker_RecordDelete(uint32_t accountId, uint32_t appId,
@@ -64,6 +74,7 @@ void BatchTracker_RecordDelete(uint32_t accountId, uint32_t appId,
     auto it = g_activeUploadBatches.find(key);
     if (it == g_activeUploadBatches.end()) return;
     it->second.uploads.erase(filename);
+    it->second.failed.erase(filename);
     it->second.deletes.insert(filename);
 }
 

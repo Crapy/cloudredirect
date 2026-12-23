@@ -14,16 +14,19 @@
 #include "log.h"
 #include "common.h"
 #include "json.h"
+#include "notes.h"
 #include <fstream>
 #include <filesystem>
 #include <sstream>
 #include <chrono>
+#include <condition_variable>
 #include <ctime>
 #include <cstring>
 #include <list>
 #include <algorithm>
 #include <limits>
 #include <unordered_set>
+#include <unordered_map>
 #ifdef _WIN32
 #include <Windows.h>
 #endif
@@ -86,6 +89,12 @@ static void RecordDurableBlobShas(uint32_t accountId, uint32_t appId,
         if (s.size() == 40) set.insert(s);
 }
 
+static void ForgetDurableBlobSha(uint32_t accountId, uint32_t appId, const std::string& shaHex) {
+    std::lock_guard<std::mutex> lk(g_durableBlobsMutex);
+    const auto it = g_durableBlobs.find((static_cast<uint64_t>(accountId) << 32) | appId);
+    if (it != g_durableBlobs.end()) it->second.erase(shaHex);
+}
+
 static bool IsBlobShaDurableThisSession(uint32_t accountId, uint32_t appId,
                                         const std::string& shaHex) {
     if (shaHex.size() != 40) return false;
@@ -94,6 +103,38 @@ static bool IsBlobShaDurableThisSession(uint32_t accountId, uint32_t appId,
     auto it = g_durableBlobs.find(key);
     return it != g_durableBlobs.end() && it->second.count(shaHex) > 0;
 }
+
+// Blobs that uploads of this process count on, until a clean-up has seen them in the cloud's
+// list. The one that follows a publish can still be running when the next uploads start, and
+// go by a list from before.
+struct AwaitedBlobs {
+    std::mutex mtx;
+    std::condition_variable changed;
+    std::unordered_map<std::string, uint64_t> paths;     // and which upload was the last
+    uint64_t uploads = 0;
+    std::unordered_set<std::string> beingDeleted;
+};
+static AwaitedBlobs& g_awaitedBlobs = *new AwaitedBlobs();   // detached threads can outlive exit()
+
+// Call it before looking whether they are there already. False: the clean-up is busy with one
+// of them, try again.
+static bool AwaitBlobs(const std::vector<ICloudProvider::UploadItem>& items) {
+    std::unique_lock<std::mutex> lock(g_awaitedBlobs.mtx);
+    ++g_awaitedBlobs.uploads;
+    for (const auto& item : items) g_awaitedBlobs.paths[item.path] = g_awaitedBlobs.uploads;
+    return g_awaitedBlobs.changed.wait_for(lock, std::chrono::seconds(5), [&items] {
+        return std::none_of(items.begin(), items.end(), [](const ICloudProvider::UploadItem& item) {
+            return g_awaitedBlobs.beingDeleted.count(item.path) > 0;
+        });
+    });
+}
+
+// How old a blob has to be before the clean-up deletes it: another device can have uploaded it
+// for a list that is about to be published.
+static std::atomic<int> g_orphanMinAgeSec{60 * 60};
+#ifdef CLOUDREDIRECT_TESTING
+void SetOrphanMinAgeForTesting(int seconds) { g_orphanMinAgeSec.store(seconds); }
+#endif
 
 // 60s blob-listing cache: VerifyAndHealManifestForPublish and GarbageCollectBlobs
 // list the same blobs/ prefix back-to-back (~20s on GDrive). Invalidated on upload/delete.
@@ -970,6 +1011,7 @@ void Shutdown() {
                && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
+        Notes::CatchUp();
         int residualSync = g_inflightSyncCount.load(std::memory_order_seq_cst);
         if (residualSync > 0) {
             LOG("[CloudStorage] Shutdown: %d in-flight SyncFromCloud call(s) did not "
@@ -1138,26 +1180,10 @@ bool StoreBlobStaged(uint32_t accountId, uint32_t appId, uint64_t batchId,
 static bool TryReadCachedBlob(const std::string& localPath,
                               const std::string& filename,
                               std::vector<uint8_t>& out) {
-    std::ifstream f(FileUtil::Utf8ToPath(localPath), std::ios::binary | std::ios::ate);
-    if (!f) return false;
-    auto rawSize = f.tellg();
-    if (rawSize < 0) {
-        LOG("[CloudStorage] RetrieveBlob: cache tellg failed for %s",
-            filename.c_str());
-        return false;
-    }
-    auto size = static_cast<std::streamoff>(rawSize);
-    out.resize(static_cast<size_t>(size));
-    if (size == 0) return true;
-    f.seekg(0, std::ios::beg);
-    f.read(reinterpret_cast<char*>(out.data()), size);
-    if (f.fail() || f.gcount() != size) {
-        LOG("[CloudStorage] RetrieveBlob: cache read failed for %s (gcount=%lld of %lld, fail=%d)",
-            filename.c_str(),
-            static_cast<long long>(f.gcount()),
-            static_cast<long long>(size),
-            f.fail() ? 1 : 0);
-        out.clear();
+    const FileRead read = FileUtil::ReadWholeFile(localPath, out);
+    if (read != FileRead::Ok) {
+        if (read == FileRead::Unreadable)
+            LOG("[CloudStorage] RetrieveBlob: the cached copy of %s can't be read now", filename.c_str());
         return false;
     }
     return true;
@@ -1315,6 +1341,28 @@ std::string PromisedShaHex(uint32_t accountId, uint32_t appId, const std::string
     return it->second.first;
 }
 
+// Keeps a copy of what Steam downloads. While that isn't possible, the manifest says that this
+// device has this version: BeginBatch refuses uploads over versions the device never had.
+static void KeepDownloaded(uint32_t accountId, uint32_t appId, const std::string& filename,
+                           const std::vector<uint8_t>& data) {
+    if (LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
+                                           data.empty() ? nullptr : data.data(), data.size())) return;
+    ManifestEntry entry;
+    entry.sha = FileUtil::SHA1(data.data(), data.size());
+    entry.size = data.size();
+    CloudAppState known;
+    if (PeekLastKnownCloudState(accountId, appId, &known, nullptr)) {
+        const auto it = known.files.find(filename);
+        if (it != known.files.end() && it->second.sha == entry.sha) {
+            entry.timestamp = it->second.timestamp;
+            entry.cloudCn = known.cn;
+        }
+    }
+    LOG("[CloudStorage] RetrieveBlob: %s can't be cached now; noting that this device has it",
+        filename.c_str());
+    UpdateManifestEntry(accountId, appId, filename, entry);
+}
+
 std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                                    const std::string& filename,
                                    bool* found,
@@ -1427,12 +1475,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                 } else {
                     LOG("[CloudStorage] RetrieveBlob: fetched from cloud (CAS %s): %s (%zu bytes)",
                         shaHex.c_str(), filename.c_str(), data.size());
-                    const uint8_t* writeData = data.empty() ? nullptr : data.data();
-                    if (!LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
-                                                        writeData, data.size())) {
-                        LOG("[CloudStorage] RetrieveBlob: WARNING - failed to cache %s locally, serving from cloud only",
-                            filename.c_str());
-                    }
+                    KeepDownloaded(accountId, appId, filename, data);
                     if (found) *found = true;
                     return data;
                 }
@@ -1455,8 +1498,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                 bool isCanonical = (resolved == canonicalPath);
                 LOG("[CloudStorage] RetrieveBlob: fetched via index (%s): %s (%zu bytes)",
                     isCanonical ? "CAS" : "legacy", filename.c_str(), data.size());
-                const uint8_t* writeData = data.empty() ? nullptr : data.data();
-                LocalStorage::WriteFileNoIncrement(accountId, appId, filename, writeData, data.size());
+                KeepDownloaded(accountId, appId, filename, data);
                 // Promote non-canonical to CAS in background.
                 // (actualSha already verified == shaHex above)
                 if (!isCanonical) {
@@ -1491,12 +1533,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                 } else {
                     LOG("[CloudStorage] RetrieveBlob: fetched from legacy CAS path (sha=%s): %s (%zu bytes)",
                         shaHex.c_str(), filename.c_str(), data.size());
-                    const uint8_t* writeData = data.empty() ? nullptr : data.data();
-                    if (!LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
-                                                        writeData, data.size())) {
-                        LOG("[CloudStorage] RetrieveBlob: WARNING - failed to cache %s locally (legacy CAS fallback)",
-                            filename.c_str());
-                    }
+                    KeepDownloaded(accountId, appId, filename, data);
                     // Promote to canonical CAS path in background.
                     CloudWorkQueue::WorkItem upload;
                     upload.type = CloudWorkQueue::WorkItem::Upload;
@@ -1527,12 +1564,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                 } else {
                     LOG("[CloudStorage] RetrieveBlob: fetched from legacy filename path: %s (%zu bytes)",
                         filename.c_str(), data.size());
-                    const uint8_t* writeData = data.empty() ? nullptr : data.data();
-                    if (!LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
-                                                        writeData, data.size())) {
-                        LOG("[CloudStorage] RetrieveBlob: WARNING - failed to cache %s locally (legacy fallback)",
-                            filename.c_str());
-                    }
+                    KeepDownloaded(accountId, appId, filename, data);
                     // Promote to CAS in background so next download hits on first try.
                     CloudWorkQueue::WorkItem upload;
                     upload.type = CloudWorkQueue::WorkItem::Upload;
@@ -1567,9 +1599,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
                 } else {
                     LOG("[CloudStorage] RetrieveBlob: fetched by content hash (sha=%s, stored under other filename %s): %s (%zu bytes)",
                         shaHex.c_str(), shaPath.c_str(), filename.c_str(), data.size());
-                    const uint8_t* writeData = data.empty() ? nullptr : data.data();
-                    LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
-                                                       writeData, data.size());
+                    KeepDownloaded(accountId, appId, filename, data);
                     // Promote a copy to this filename's canonical path so the next
                     // request hits first try. Don't delete the source -- another
                     // filename references it.
@@ -1591,12 +1621,7 @@ std::vector<uint8_t> RetrieveBlob(uint32_t accountId, uint32_t appId,
             if (g_provider->Download(legacyPath, data)) {
                 LOG("[CloudStorage] RetrieveBlob: fetched from legacy path (no manifest SHA): %s (%zu bytes)",
                     filename.c_str(), data.size());
-                const uint8_t* writeData = data.empty() ? nullptr : data.data();
-                if (!LocalStorage::WriteFileNoIncrement(accountId, appId, filename,
-                                                    writeData, data.size())) {
-                    LOG("[CloudStorage] RetrieveBlob: WARNING - failed to cache %s locally (legacy, no SHA)",
-                        filename.c_str());
-                }
+                KeepDownloaded(accountId, appId, filename, data);
                 if (found) *found = true;
                 return data;
             }
@@ -1737,7 +1762,7 @@ bool UploadCasBlobs(uint32_t accountId, uint32_t appId,
     }
 
     // UploadBatch skips blobs that already exist (CAS), so re-uploads are cheap.
-    const bool ok = g_provider->UploadBatch(items);
+    const bool ok = AwaitBlobs(items) && g_provider->UploadBatch(items);
     InvalidateBlobIndex(accountId, appId);
     InvalidateBlobListingCache(accountId, appId);
     if (!ok) {
@@ -1776,8 +1801,9 @@ bool DeleteBlobStaged(uint32_t accountId, uint32_t appId,
 
     std::string localPath = LocalBlobPath(accountId, appId, filename);
     if (localPath.empty()) return false; // path traversal blocked
-    std::error_code ec;
-    std::filesystem::remove(FileUtil::Utf8ToPath(localPath), ec);
+    // If it stays, nothing lists it: the manifest goes by what was committed.
+    if (!FileUtil::RemoveFile(localPath))
+        LOG("[CloudStorage] DeleteBlob: the cached copy of %s can't be removed now", filename.c_str());
 
     // Empty-parent cleanup routed through LocalStorage to share the
     // WriteFileNoIncrement mutex (avoids TOCTOU on concurrent writes).
@@ -1913,22 +1939,33 @@ bool VerifyAndHealManifestForPublish(uint32_t accountId, uint32_t appId,
         // Blob missing on cloud. Heal from the local cache only if it still hashes
         // to the entry's SHA; otherwise it diverged, so drop the entry.
         if (!shaHex.empty()) {
-            std::vector<uint8_t> local = LocalStorage::ReadFile(accountId, appId, filename);
-            bool localMatches = (ShaToHex(FileUtil::SHA1(local.data(), local.size())) == shaHex);
+            std::vector<uint8_t> local;
+            const FileRead read = LocalStorage::ReadFile(accountId, appId, filename, local);
+            if (read == FileRead::Unreadable) {
+                // It may well be the right one. Without this file in the list, other devices
+                // would delete theirs.
+                LOG("[CloudStorage] VerifyManifest app %u: the cached copy of %s can't be read now; "
+                    "not publishing yet", appId, filename.c_str());
+                return false;
+            }
+            bool localMatches = read == FileRead::Ok &&
+                ShaToHex(FileUtil::SHA1(local.data(), local.size())) == shaHex;
             if (localMatches) {
                 ICloudProvider::UploadItem item;
                 item.path = CloudBlobPathByNameAndSHA(accountId, appId, filename, shaHex);
                 item.data = std::move(local);
                 std::vector<ICloudProvider::UploadItem> one;
                 one.push_back(std::move(item));
-                if (g_provider->UploadBatch(one)) {
+                if (AwaitBlobs(one) && g_provider->UploadBatch(one)) {
                     healed.push_back(filename);
                     ++it;
                     continue;
                 }
-                LOG("[CloudStorage] VerifyManifest app %u: heal upload failed for %s",
+                // Never advertise it before it is there. But without it in the list, other
+                // devices would delete their copy over one failed upload.
+                LOG("[CloudStorage] VerifyManifest app %u: heal upload failed for %s; not publishing yet",
                     appId, filename.c_str());
-                // Upload failed -> not durable; drop so we never advertise it.
+                return false;
             }
         }
 
@@ -2001,7 +2038,7 @@ bool PromoteStagedBatchForCommit(uint32_t accountId, uint32_t appId,
 
     if (!batchItems.empty()) {
         // CAS dedup moved into UploadBatch's parallel workers (per-file, native-faithful).
-        if (!g_provider->UploadBatch(batchItems)) {
+        if (!AwaitBlobs(batchItems) || !g_provider->UploadBatch(batchItems)) {
             LOG("[CloudStorage] PromoteStagedBatch app %u batch %llu: batch upload failed",
                 appId, (unsigned long long)batchId);
             return false;
@@ -2180,7 +2217,8 @@ bool HasLocalBlob(uint32_t accountId, uint32_t appId, const std::string& filenam
 
 
 // GC: delete unreferenced blobs. Keeps manifest-referenced canonical and
-// legacy-SHA blobs; deletes everything else. Requires complete listing.
+// legacy-SHA blobs, those that are still to be published, and recent ones;
+// deletes everything else. Requires complete listing.
 // Returns count deleted, or -1 on error.
 int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
     if (appId == CloudIntercept::kAccountScopeAppId) {
@@ -2215,6 +2253,11 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
     }
 
     // Keep-set from authoritative cloud state (not local manifest, which is often incomplete).
+    uint64_t uploadsBefore;
+    {
+        std::lock_guard<std::mutex> lock(g_awaitedBlobs.mtx);
+        uploadsBefore = g_awaitedBlobs.uploads;
+    }
     CloudStorage::StateFetchResult cloudState = FetchCloudState(accountId, appId);
     if (cloudState.status != CloudStorage::StateFetchStatus::Ok) {
         LOG("[GC] app=%u: cloud state unavailable (status=%d) -- refusing GC to avoid deleting referenced blobs",
@@ -2245,8 +2288,21 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
 
     for (const auto& [filename, fe] : cloudState.state.files)
         addRef(filename, fe.sha);
+    {
+        // From here on the list protects them. (One clean-up runs at a time: SaveSnapshots::AppMutex.)
+        std::lock_guard<std::mutex> lock(g_awaitedBlobs.mtx);
+        for (const auto& path : keepCanonicalPaths) {
+            const auto awaited = g_awaitedBlobs.paths.find(path);
+            if (awaited != g_awaitedBlobs.paths.end() && awaited->second <= uploadsBefore)
+                g_awaitedBlobs.paths.erase(awaited);
+        }
+    }
 
-    Manifest manifest = LoadLocalManifest(accountId, appId);
+    Manifest manifest;
+    if (ReadLocalManifest(accountId, appId, manifest) == FileRead::Unreadable) {
+        LOG("[GC] app=%u: the local manifest can't be read now, refusing GC", appId);
+        return -1;
+    }
     for (const auto& [filename, entry] : manifest)
         addRef(filename, entry.sha);
 
@@ -2270,7 +2326,16 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
         }
     }
 
+    // By the provider's clock: the newest blob is no younger than now.
+    uint64_t newest = 0;
+    for (const auto& fi : remoteBlobs) newest = (std::max)(newest, fi.modifiedTime);
+    const uint64_t minAge = static_cast<uint64_t>(g_orphanMinAgeSec.load());
+    const auto isRecent = [&](const ICloudProvider::FileInfo& fi) {
+        return minAge > 0 && (fi.modifiedTime == 0 || newest - fi.modifiedTime < minAge);
+    };
+
     std::vector<std::string> orphans;
+    size_t recent = 0;
     // Legacy blobs whose canonical CAS equivalent is missing -- promote these.
     struct PromoteEntry {
         std::string legacyPath;
@@ -2292,7 +2357,8 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
                 bool referenced = keepCanonicalPaths.count(fi.path) != 0 ||
                                   keepLegacySHAs.count(leaf) != 0;
                 if (!referenced) {
-                    orphans.push_back(fi.path);
+                    if (isRecent(fi)) ++recent;
+                    else orphans.push_back(fi.path);
                 }
                 continue;
             }
@@ -2301,7 +2367,8 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
         // 2. Legacy CAS: blobs/{sha} -- keep iff sha referenced.
         if (isHexSha(rel)) {
             if (keepLegacySHAs.count(rel) == 0) {
-                orphans.push_back(fi.path);
+                if (isRecent(fi)) ++recent;
+                else orphans.push_back(fi.path);
             }
             continue;
         }
@@ -2313,6 +2380,8 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
             // Manifest references this file but canonical CAS blob is missing.
             // Promote legacy blob to canonical path instead of deleting.
             promotions.push_back({fi.path, it->second.canonicalPath, it->second.shaHex});
+        } else if (isRecent(fi)) {
+            ++recent;
         } else {
             orphans.push_back(fi.path);
         }
@@ -2352,8 +2421,8 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
     }
 
     if (orphans.empty()) {
-        LOG("[GC] app=%u: all %zu cloud blobs are referenced, nothing to GC",
-            appId, remoteBlobs.size());
+        LOG("[GC] app=%u: all %zu cloud blobs are referenced (%zu are not, but recent), nothing to GC",
+            appId, remoteBlobs.size() - recent, recent);
         return promoted;
     }
 
@@ -2362,11 +2431,20 @@ int GarbageCollectBlobs(uint32_t accountId, uint32_t appId) {
 
     int deleted = 0;
     for (const auto& path : orphans) {
+        {
+            std::lock_guard<std::mutex> lock(g_awaitedBlobs.mtx);
+            if (g_awaitedBlobs.paths.count(path)) continue;   // an upload has started since
+            g_awaitedBlobs.beingDeleted.insert(path);
+        }
+        ForgetDurableBlobSha(accountId, appId, path.substr(path.rfind('/') + 1));
         if (g_provider->Remove(path)) {
             ++deleted;
         } else {
             LOG("[GC] app=%u: failed to delete blob %s", appId, path.c_str());
         }
+        std::lock_guard<std::mutex> lock(g_awaitedBlobs.mtx);
+        g_awaitedBlobs.beingDeleted.erase(path);
+        g_awaitedBlobs.changed.notify_all();
     }
 
     LOG("[GC] app=%u: deleted %d/%zu orphaned blobs", appId, deleted, orphans.size());
@@ -3139,14 +3217,14 @@ static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep)
                         rel == kRootTokenFilename || rel == kLegacyRootTokenFilename ||
                         rel == kFileTokensFilename || rel == kLegacyFileTokensFilename ||
                         rel == kDeletedFilename || rel == kLegacyDeletedFilename) continue;
-                    if (CloudIntercept::IsReservedBlobFilename(rel)) continue;
+                    if (CloudIntercept::IsReservedBlobFilename(rel) ||
+                        LocalStorage::IsOldTemporaryFile(rel)) continue;
                     // Canonicalize so a legacy-named local blob isn't re-uploaded when its canonical sibling is already in cloud.
                     if (cloudBlobNames.count(CanonicalizeInternalMetadataName(rel))) continue;
 
-                    std::ifstream f(entry.path(), std::ios::binary);
-                    if (!f) continue;
-                    std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)),
-                                              std::istreambuf_iterator<char>());
+                    std::vector<uint8_t> data;
+                    if (FileUtil::ReadWholeFile(FileUtil::PathToUtf8(entry.path()), data) != FileRead::Ok)
+                        continue;
                     // CAS: upload to blobs/{filename}/{sha}.
                     auto sha = FileUtil::SHA1(data.data(), data.size());
                     std::string shaHex = ShaToHex(sha);
@@ -3167,15 +3245,8 @@ static bool SyncFromCloudInner(uint32_t accountId, uint32_t appId, bool isSweep)
         }
 
         auto seedMeta = [&](const char* filename) {
-            std::string localFile = storagePath + filename;
-            std::error_code metaEc;
-            auto localFilePath = FileUtil::Utf8ToPath(localFile);
-            if (!std::filesystem::exists(localFilePath, metaEc) || metaEc) return;
-
-            std::ifstream f(localFilePath, std::ios::binary);
-            if (!f) return;
-            std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)),
-                                      std::istreambuf_iterator<char>());
+            std::vector<uint8_t> data;
+            if (FileUtil::ReadWholeFile(storagePath + filename, data) != FileRead::Ok) return;
 
             CloudWorkQueue::WorkItem wi;
             wi.type = CloudWorkQueue::WorkItem::Upload;

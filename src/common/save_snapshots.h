@@ -52,7 +52,8 @@ struct Snapshot {
     uint64_t TotalSize() const;
 };
 
-enum class Fetch { Ok, Missing, Error };
+// Busy: this device has the content, but something has the file open just now.
+enum class Fetch { Ok, Missing, Error, Busy };
 // Supplies one file's bytes during a capture. The store re-checks the SHA.
 using ContentSource = std::function<Fetch(const std::string& name, const FileRef& ref,
                                           std::vector<uint8_t>& out)>;
@@ -74,7 +75,9 @@ struct CaptureResult {
     bool skippedDuplicate = false; // ok, but nothing written: newest already matches
     std::string id;
     std::string error;
-    bool cannotStore = false;      // failed on writing it, a full disk for example
+    // Failed for now, but can work later: on writing it (a full disk, for example), or
+    // because something has one of the files open.
+    bool notNow = false;
     std::vector<std::string> droppedMissing;
 };
 
@@ -134,8 +137,9 @@ void SetSweepGraceSecondsForTesting(int seconds);
 
 // After a successful publish (detached publish thread, caller holds AppMutex):
 // captures `base` (the cloud state replaced) as Cloud when it has no snapshot yet,
-// then `published` as Auto, then prunes.
-void CaptureAfterPublish(uint32_t accountId, uint32_t appId,
+// then `published` as Auto, then prunes. False when `base` could not be kept: its content
+// is only in the cloud then.
+bool CaptureAfterPublish(uint32_t accountId, uint32_t appId,
                          const CloudStorage::CloudAppState& base,
                          const CloudStorage::CloudAppState& published);
 
