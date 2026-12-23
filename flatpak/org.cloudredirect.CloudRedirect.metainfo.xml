@@ -38,6 +38,15 @@
   <content_rating type="oars-1.1" />
   
   <releases>
+    <release version="2.7.2" date="2026-12-24">
+      <description>
+        <p>Saves stay safe when something goes wrong halfway: another program has
+        CloudRedirect's files in use, the disk is full, the cloud's drive is
+        unplugged, or Steam or the computer ends at the wrong moment. Before, a
+        save could then be replaced by an older one or never be uploaded. While
+        such a problem lasts, Steam can say that it couldn't sync.</p>
+      </description>
+    </release>
     <release version="2.7.1" date="2026-12-22">
       <description>
         <p>Works with the December 2026 Steam client on Linux (build 1797451042).
