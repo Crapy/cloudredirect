@@ -14,9 +14,13 @@
 
 namespace fs = std::filesystem;
 static Json::Value Boolean(bool value) { Json::Value v; v.type = Json::Type::Bool; v.boolVal = value; return v; }
+// Empty as well when the process it is about ends meanwhile: reading its file fails then, which
+// an istreambuf_iterator would throw.
 static std::string ReadText(const fs::path& path) {
-    std::ifstream file(path);
-    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    std::ifstream file(path, std::ios::binary);
+    std::ostringstream text;
+    text << file.rdbuf();
+    return file.is_open() && text.good() ? text.str() : std::string();
 }
 static std::string Architecture(const fs::path& path) {
     std::ifstream file(path, std::ios::binary);
@@ -63,7 +67,8 @@ int Diagnose(bool jsonOutput) {
     auto status = Json::Parse(ReadText(RuntimeStatus::Path()));
     std::error_code ec;
     fs::directory_iterator processes("/proc", ec);
-    for (const auto& entry : processes) {
+    for (const fs::directory_iterator end; !ec && processes != end; processes.increment(ec)) {
+        const fs::directory_entry& entry = *processes;
         const auto id = entry.path().filename().string();
         if (id.empty() || !std::all_of(id.begin(), id.end(), [](char c){return c >= '0' && c <= '9';})) continue;
         const auto comm = ReadText(entry.path() / "comm");
